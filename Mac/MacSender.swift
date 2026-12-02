@@ -32,7 +32,7 @@ enum SenderTransport {
 }
 
 @available(macOS 14.0, *)
-final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
+final class MacSender: NSObject, SCStreamOutput {
 
     // Status surfaced to the UI (updated on main thread).
     @MainActor var onStatus: ((String) -> Void)?
@@ -70,6 +70,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
     @MainActor var onDisplayIdentityBumped: ((UInt32) -> Void)?
 
     private var stream: SCStream?
+    private let streamStopDelegate = StreamStopDelegate()
     // Never reconfigured, only replaced: capture and the timers read it on
     // `queue` while setup, reconfigure and stop() swap it from other threads.
     // It may be read with `pipelineLock` held, never the other way around.
@@ -380,6 +381,9 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
         self.baseIdentityOffset = identityOffset
         self.awaitingWake = awaitingWake
         super.init()
+        streamStopDelegate.onStop = { [weak self] stream, error in
+            self?.streamDidStop(stream, error: error)
+        }
     }
 
     // MARK: - Lifecycle
@@ -1344,7 +1348,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
             self?.sendStreamConfiguration(chosen)
         }
 
-        let stream = SCStream(filter: filter, configuration: config, delegate: self)
+        let stream = SCStream(filter: filter, configuration: config, delegate: streamStopDelegate)
         do {
             try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
             self.stream = stream
@@ -1531,11 +1535,19 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
         }
     }
 
-    func stream(_ stream: SCStream, didStopWithError error: Error) {
+    private func streamDidStop(_ stream: AnyObject?, error: (any Error)?) {
         // A retired stream commonly reports its stop after the replacement is
         // already live. It must not tear down that replacement (#203).
-        guard stream === self.stream else { return }
-        Log.info("stream stopped with error: \(error)")
+        guard let stream, stream === self.stream else { return }
+        handleActiveStreamStop(with: error)
+    }
+
+    private func handleActiveStreamStop(with error: (any Error)?) {
+        if let error {
+            Log.info("stream stopped with error: \(error)")
+        } else {
+            Log.info("stream stopped without an error")
+        }
         // The user stopped this capture from the system UI (the menu bar's
         // recording indicator / "Stop Extending"). That is a disconnect, not
         // a fault: restarting capture would defy the user — and macOS
@@ -1547,7 +1559,8 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
             Task { @MainActor in self.onCaptureStoppedByUser?() }
             return
         }
-        Task { await status("Capture stopped: \(error.localizedDescription)") }
+        let description = error?.localizedDescription ?? "capture ended unexpectedly"
+        Task { await status("Capture stopped: \(description)") }
         // E.g. display sleep can tear the virtual display down underneath the
         // stream — rebuild instead of sitting dead until an app restart.
         guard !stopped, mode == .extend else { return }
@@ -3209,6 +3222,17 @@ extension MacSender {
 
     func discardPipelineForTesting(ofCancelledStartWith ownEncoder: VideoEncoder) {
         discardPipeline(ofCancelledStartWith: ownEncoder)
+    }
+
+    var streamStopDelegateForTesting: any SCStreamDelegate { streamStopDelegate }
+
+    func handleActiveStreamStopForTesting(with error: (any Error)?) {
+        handleActiveStreamStop(with: error)
+    }
+
+    /// On `queue`.
+    var captureRecoveryArmedForTesting: Bool {
+        captureRecoveryWork != nil
     }
 }
 #endif

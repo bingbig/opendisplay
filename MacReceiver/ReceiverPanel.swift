@@ -24,6 +24,12 @@ struct ReceiverSections: View {
         }
 
         Section {
+            Toggle("Play audio from connected Mac", isOn: $controller.playAudio)
+        } footer: {
+            Text("Plays the sending Mac's system audio through this Mac's selected output device.")
+        }
+
+        Section {
             Toggle("Performance overlay", isOn: $showAnalytics)
         } footer: {
             Text("FPS, bitrate, frame timing, and latency graphs at the bottom of the video window while streaming — the same HUD the iPhone app has.")
@@ -75,6 +81,14 @@ private struct ReceiverStatusSection: View {
                     Text("Stream")
                     Spacer()
                     Text("\(Int(receiver.videoSize.width))×\(Int(receiver.videoSize.height)) @ \(receiver.fps) fps")
+                        .foregroundColor(.secondary)
+                }
+            }
+            if receiver.receivingAudio {
+                HStack {
+                    Text("Audio")
+                    Spacer()
+                    Text("Playing (48 kHz Stereo)")
                         .foregroundColor(.secondary)
                 }
             }

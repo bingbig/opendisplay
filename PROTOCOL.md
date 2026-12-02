@@ -57,9 +57,9 @@ sender reaches it identically over WiFi (dial the discovered address) and
 over USB (dial a tunneled port), and one code path serves both transports.
 
 * The protocol runs over a **single TCP connection**. Video, control
-  messages, and telemetry all share it, in both directions. The one
-  optional exception is the UDP cursor side channel (section 6.3), which
-  carries nothing a receiver cannot also get over TCP.
+  messages, and telemetry all share it, in both directions. Two optional side
+  channels exist to avoid video head-of-line blocking: the UDP cursor side
+  channel (section 6.3) and the TCP system-audio side channel (section 6.8).
 * There is no TLS and no authentication at `pv` 3. The protocol is designed
   for trusted local networks and direct cables. Implementations SHOULD
   disable Nagle's algorithm (TCP_NODELAY); input events are tiny packets and
@@ -355,6 +355,11 @@ nothing before it arrives.
 * `videoCaps` (array, optional): codec-specific decoder/presentation envelopes
   (section 6.5). Absent means the legacy H.264 contract. Additive at `pv` 3,
   no bump.
+* `audioPort` (int, optional) and `audioToken` (string, optional): a TCP port
+  and per-session token on the receiver for the system-audio side channel
+  (section 6.8). Present only on an adopted session while the audio listener
+  is bound. Absent means the receiver accepts no audio stream. Additive at
+  `pv` 3, no bump.
 
 A receiver MUST re-send `hello` on the live connection whenever its
 announced dimensions change (rotation, a fold, a window resize). The
@@ -715,6 +720,38 @@ change for any of this: `streamConfig` announces the stream.
 In mirror sessions `panel` only bounds the stream; the desktop is the
 sender's own display.
 
+### 6.8 System audio side channel (`hello.audioPort`, `hello.audioToken`)
+
+System audio travels on its own receiver-listened TCP connection rather than
+the main video/control socket so multi-hundred-KB video keyframes cannot stall
+real-time audio and the `pv <= 3` JSON/Annex-B demux heuristic (section 4) is
+untouched.
+
+* **Capability-gated and optional.** A receiver that offers audio playback
+  binds a TCP listener (`TCP_NODELAY`; the official Mac receiver prefers TCP
+  port + 2, so 9002 by default, falling back to an ephemeral port if busy),
+  generates a fresh random token per adopted session, and advertises both as
+  `hello.audioPort` and `hello.audioToken`. Provisional `hello` messages sent
+  to unproven newcomer connections (section 1) MUST omit both fields. A
+  receiver that disables audio mid-session closes the listener and re-sends
+  `hello` without `audioPort` / `audioToken`.
+* **Handshake.** The sender dials `audioPort` on the host reached by the live
+  TCP session and sends one length-prefixed UTF-8 JSON frame (section 3):
+  `{"type":"audioHello","token":"<audioToken>","codec":"pcm_s16le","sampleRate":48000,"channels":2}`.
+  The receiver verifies `token` against the active session's `audioToken` and
+  validates the format; any mismatch or >3 s silence closes the candidate
+  socket without disturbing an active audio stream. On acceptance the receiver
+  replies with a length-prefixed `{"type":"audioAck"}` frame.
+* **Audio frames.** Subsequent sender-to-receiver frames on the audio socket
+  are length-prefixed (`[4-byte big-endian payload length][payload]`), where
+  `payload` is a 20-byte big-endian header followed by interleaved signed
+  16-bit little-endian stereo PCM (`pcm_s16le`, 4 bytes per stereo frame):
+  * bytes `0..8`: `sequence` (`uint64`, starts at 1 per audio connection)
+  * bytes `8..16`: `captureMs` (`int64`, sender wall-clock ms since Unix epoch)
+  * bytes `16..18`: `frameCount` (`uint16`, stereo frames in this packet, `1..4800`)
+  * bytes `18..20`: `flags` (`uint16`, `0` reserved)
+  * bytes `20..`: `frameCount * 4` bytes of interleaved `L, R` `int16` LE samples.
+
 ## 7. Coordinate spaces and units
 
 The most common third-party bug is a unit mismatch, so here is every space
@@ -859,6 +896,7 @@ Mechanics at a glance (the policy behind them lives in COMPATIBILITY.md):
 | 3 (additive) | `hello.videoCaps`, `displayMaxFrameRate`, and `streamConfig` (6.5); legacy peers remain implicit H.264 |
 | 3 (additive) | `hello.power` and `power` (6.6); direct cable only |
 | 3 (additive) | `hello.panel` (6.7); `pixelsWide/High/scale` deprecated, removed at the next bump |
+| 3 (additive) | `hello.audioPort` / `hello.audioToken` and the TCP system-audio side channel (6.8); optional, no bump |
 | 4 (reserved) | Typed frame header replacing the section 4 demux heuristic (two-phase migration) |
 
 ---
@@ -918,3 +956,4 @@ This file is versioned by git; the authoritative change log is
 | 2026-08-26 | Additive: `hello.cursorPort` and the UDP cursor side channel (section 6.3) |
 | 2026-09-30 | Additive: `hello.power` and `power`, direct cable only (section 6.6) |
 | 2026-10-01 | Additive: `hello.panel`, the sender decides the desktop (section 6.7); limits are in the current orientation (6.5); `pixelsWide/High/scale` deprecated |
+| 2026-12-02 | Additive: `hello.audioPort` / `hello.audioToken` and the TCP system-audio side channel (section 6.8) |

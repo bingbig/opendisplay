@@ -124,6 +124,16 @@ pub struct Hello {
         deserialize_with = "lenient_power"
     )]
     pub power: Option<Vec<String>>,
+    /// TCP port for the optional system-audio side channel (§6.8).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient_opt_u32"
+    )]
+    pub audio_port: Option<u32>,
+    /// Per-session token required in `audioHello` on the audio channel (§6.8).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_token: Option<String>,
 }
 
 impl Hello {
@@ -855,5 +865,18 @@ mod tests {
                 String::from_utf8_lossy(&p)
             );
         }
+    }
+
+    #[test]
+    fn hello_parses_optional_audio_side_channel_offer() {
+        let m = ControlMessage::parse(
+            br#"{"type":"hello","pixelsWide":5120,"pixelsHigh":2880,"scale":2,"pv":3,"audioPort":9002,"audioToken":"deadbeefcafebabe"}"#,
+        )
+        .unwrap();
+        let ControlMessage::Hello(h) = m else {
+            panic!("expected Hello");
+        };
+        assert_eq!(h.audio_port, Some(9002));
+        assert_eq!(h.audio_token.as_deref(), Some("deadbeefcafebabe"));
     }
 }

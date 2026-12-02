@@ -100,7 +100,7 @@ use case, mostly a 5K iMac next to an Apple silicon laptop.
 | Different Apple IDs, no account | ✅ | Same Apple ID for full quality | ✅ | ❌ (account) | ✅ | ✅ | ✅ |
 | Several receiving Macs | ✅ | ? | ? | ✅ | ✅ | ? | ? |
 | Keyboard and mouse at the receiving Mac | ❌ ([planned](https://github.com/peetzweg/opendisplay/issues/16)) | ❌ | ✅ | ✅ | ✅ | ? | ? |
-| Audio | ❌ | ✅ | ? | ? | ✅ | ✅ | ✅ |
+| Audio | ✅ (Mac receiver) | ✅ | ? | ? | ✅ | ✅ | ✅ |
 | Shut down the receiving Mac from the sender | ✅ over a cable | ? | ? | ? | ? | ? | ? |
 | iPhone and iPad as displays too | ✅ | ❌ | iPad only | ✅ | ❌ | ❌ | ❌ |
 
@@ -280,7 +280,10 @@ remain available under those terms.)
 private API. The same risk applies to every virtual-display product.
 The capture/streaming pipeline itself uses only public APIs.
 
-**Audio?** Out of scope for now.
+**Audio?** Supported when streaming from a Mac to **OpenDisplay Receiver** on
+another Mac (48 kHz stereo system audio over a low-latency side channel, with
+optional automatic muting of the sending Mac's built-in speakers). iOS and
+Android audio playback are still on the roadmap.
 
 ## Linux sender (beta)
 

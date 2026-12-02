@@ -23,6 +23,9 @@ struct PhoneInfo: Decodable {
                           // (PROTOCOL.md 6.6); absent = none offered
     let panel: PanelInfo? // the receiver's panel facts (PROTOCOL.md 6.7);
                           // absent on older receivers → legacy facts
+    let audioPort: Int?   // TCP port for the system-audio side channel
+                          // (PROTOCOL.md 6.8); absent = receiver takes no audio
+    let audioToken: String? // per-session token required in audioHello
 
     var kind: String { device ?? "device" }
     var protocolVersion: Int { pv ?? WireProtocol.assumedWhenAbsent }

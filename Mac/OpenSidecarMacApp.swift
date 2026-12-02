@@ -151,8 +151,12 @@ final class DeviceSession: ObservableObject, Identifiable {
     // The live TCP path runs over a cable (Thunderbolt Bridge / Ethernet)
     // rather than WiFi — reported by the sender once connected.
     @Published var wired = false
+    @Published var audioStreaming = false
 
-    var transportLabel: String { onUSB ? "USB" : wired ? "Cable" : "WiFi" }
+    var transportLabel: String {
+        let base = onUSB ? "USB" : wired ? "Cable" : "WiFi"
+        return audioStreaming ? "\(base) · Audio" : base
+    }
 
     // The Display size control (extend only): the choice for this device
     // and what each choice gives on it, from the latest hello.
@@ -225,6 +229,20 @@ final class SenderController: ObservableObject {
     @Published var mode = CaptureMode(rawValue: UserDefaults.standard.string(forKey: "mode") ?? "") ?? .extend
     @Published var quality = StreamQuality(rawValue: UserDefaults.standard.string(forKey: "quality") ?? "") ?? .best {
         didSet { UserDefaults.standard.set(quality.rawValue, forKey: "quality") }
+    }
+    @Published var streamAudio: Bool = UserDefaults.standard.object(forKey: "streamAudio") == nil
+        ? true : UserDefaults.standard.bool(forKey: "streamAudio") {
+        didSet {
+            UserDefaults.standard.set(streamAudio, forKey: "streamAudio")
+            sessions.forEach { $0.sender.setStreamAudio(streamAudio) }
+        }
+    }
+    @Published var muteLocalAudio: Bool = UserDefaults.standard.object(forKey: "muteLocalAudio") == nil
+        ? true : UserDefaults.standard.bool(forKey: "muteLocalAudio") {
+        didSet {
+            UserDefaults.standard.set(muteLocalAudio, forKey: "muteLocalAudio")
+            LocalAudioMuteController.shared.setMuteEnabled(muteLocalAudio)
+        }
     }
 
     var running: Bool { !sessions.isEmpty }
@@ -302,6 +320,7 @@ final class SenderController: ObservableObject {
     private var everOnCable: Set<String> = []
 
     init() {
+        LocalAudioMuteController.shared.setMuteEnabled(muteLocalAudio)
         startBrowsing()
         usbWatcher = UsbmuxDeviceWatcher { [weak self] devices in
             self?.usbmuxDevices = devices
@@ -738,7 +757,8 @@ final class SenderController: ObservableObject {
         let sender = MacSender(transport: transport, name: name, mode: mode,
                                quality: quality, displaySerial: Self.displaySerial(for: id),
                                identityOffset: identityOffset(for: id),
-                               awaitingWake: awaitingWake)
+                               awaitingWake: awaitingWake,
+                               streamAudio: streamAudio)
         let session = DeviceSession(id: id, target: target, name: name, sender: sender)
         if case .wifi(let result) = target {
             session.wifiServiceName = serviceName(of: result)
@@ -812,6 +832,11 @@ final class SenderController: ObservableObject {
         sender.onTransportPath = { [weak session] wired in
             session?.wired = wired
         }
+        sender.onAudioStreaming = { [weak session] active in
+            guard let session else { return }
+            session.audioStreaming = active
+            LocalAudioMuteController.shared.setSessionAudioActive(sessionID: session.id, active: active)
+        }
         sender.onPeerClosed = { [weak self, weak session] in
             // The receiver app quit — a deliberate goodbye, so no reconnect
             // waits around. Reopening the app is a fresh start handled by
@@ -872,6 +897,7 @@ final class SenderController: ObservableObject {
     }
 
     private func end(_ session: DeviceSession) {
+        LocalAudioMuteController.shared.removeSession(sessionID: session.id)
         session.sender.stop()
         sessions.removeAll { $0.id == session.id }
     }
@@ -880,7 +906,10 @@ final class SenderController: ObservableObject {
     func restartAll() {
         guard running else { return }
         let targets = sessions.map(\.target)
-        sessions.forEach { $0.sender.stop() }
+        sessions.forEach {
+            LocalAudioMuteController.shared.removeSession(sessionID: $0.id)
+            $0.sender.stop()
+        }
         sessions.removeAll()
         targets.forEach { connect(to: $0) }
         autoConnect()   // a rebuilt WiFi session may deserve its cable back
@@ -1104,6 +1133,17 @@ struct ContentView: View {
                     }
                     .onChange(of: controller.quality) { controller.restartAll() }
                     Text(controller.quality.explanation)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                VStack(alignment: .leading, spacing: 6) {
+                    Toggle("Stream system audio", isOn: $controller.streamAudio)
+                    if controller.streamAudio {
+                        Toggle("Mute this Mac while streaming audio", isOn: $controller.muteLocalAudio)
+                            .font(.callout)
+                    }
+                    Text("Plays system audio through receivers that support audio (such as OpenDisplay Receiver on another Mac).")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }

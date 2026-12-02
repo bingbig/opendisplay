@@ -69,6 +69,7 @@ final class StreamReceiver: ObservableObject {
     @Published var status = "Starting…"
     @Published var fps = 0
     @Published var connected = false
+    @Published private(set) var receivingAudio = false
     @Published var videoSize = CGSize.zero   // for touch coordinate mapping
     @Published var perf = PerfStats()
     // Compatibility signal from the connected Mac (issue #132). Nil = no signal.
@@ -122,6 +123,10 @@ final class StreamReceiver: ObservableObject {
     private var cursorUpdatesThisWindow = 0
     private var cursorLostThisWindow = 0
     private var cursorPort: UInt16 { port &+ 1 }
+    private let audioChannel = AudioReceiverChannel()
+    private var audioEnabled = false
+    private var audioPortAnnounced = false
+    private var audioPort: UInt16 { port &+ 2 }
     private let queue = DispatchQueue(label: "receiver.video")
     private var buffer = Data()
     private var formatDesc: CMVideoFormatDescription?
@@ -362,6 +367,44 @@ final class StreamReceiver: ObservableObject {
         self.maxEncodeWide = maxEncodeWide
         self.maxEncodeHigh = maxEncodeHigh
         displayLayer.videoGravity = .resizeAspect
+        audioChannel.onActiveChanged = { [weak self] active in
+            self?.receivingAudio = active
+        }
+        audioChannel.onPortChanged = { [weak self] bound in
+            guard let self, let conn = self.connection, conn.state == .ready else { return }
+            if (bound != nil) != self.audioPortAnnounced {
+                self.sendHello(on: conn)
+            }
+        }
+    }
+
+    /// Enable or withdraw the system-audio side channel (PROTOCOL.md 6.8).
+    /// Toggling mid-session starts or stops the audio listener and re-sends
+    /// `hello` so a connected sender attaches or detaches without touching video.
+    func setAudioEnabled(_ enabled: Bool) {
+        queue.async {
+            guard enabled != self.audioEnabled else { return }
+            self.audioEnabled = enabled
+            if enabled {
+                if self.listener != nil {
+                    if self.connection != nil {
+                        _ = self.audioChannel.beginSession()
+                    }
+                    self.audioChannel.start(preferredPort: self.audioPort, on: self.queue)
+                    if let conn = self.connection, conn.state == .ready,
+                       self.audioChannel.boundPort != nil, !self.audioPortAnnounced {
+                        self.sendHello(on: conn)
+                    }
+                }
+            } else {
+                let wasAnnounced = self.audioPortAnnounced
+                self.audioPortAnnounced = false
+                self.audioChannel.stop()
+                if wasAnnounced, let conn = self.connection, conn.state == .ready {
+                    self.sendHello(on: conn)
+                }
+            }
+        }
     }
 
     func start(port: UInt16 = 9000) {
@@ -455,6 +498,8 @@ final class StreamReceiver: ObservableObject {
                 self.listener = nil
                 self.listenerHealthy = false
                 self.stopCursorListener()
+                self.audioPortAnnounced = false
+                self.audioChannel.stop()
                 self.setConnected(false)
                 self.setStatus(status)
                 completion?()
@@ -679,6 +724,9 @@ final class StreamReceiver: ObservableObject {
         }
         listener?.start(queue: queue)
         startCursorListener()
+        if audioEnabled {
+            audioChannel.start(preferredPort: audioPort, on: queue)
+        }
     }
 
     /// Make `conn` the session: replace any existing connection and reset
@@ -703,6 +751,12 @@ final class StreamReceiver: ObservableObject {
         resetStreamState()
         lastCursorSeq = 0   // the sender restarts its cursor sequence per session
         cursorPortAnnounced = false
+        audioPortAnnounced = false
+        if audioEnabled {
+            _ = audioChannel.beginSession()
+        } else {
+            audioChannel.endSession()
+        }
         // Hide the previous sender's cursor: replayed into a fresh video view
         // it would ghost over a new sender that never sends one (mirror mode
         // hides no local cursor and streams no sprite).
@@ -975,6 +1029,14 @@ final class StreamReceiver: ObservableObject {
         // so a sender never dials a port nobody answers on.
         let announcesCursorPort = includeCursorPort && cursorListenerReady
         if announcesCursorPort { hello["cursorPort"] = Int(cursorPort) }
+        // Additive system-audio side channel (PROTOCOL.md 6.8): only offered
+        // on the adopted session once the TCP audio listener is bound.
+        let boundAudioPort = (includeCursorPort && audioEnabled) ? audioChannel.boundPort : nil
+        if let boundAudioPort {
+            let token = audioChannel.sessionToken ?? audioChannel.beginSession()
+            hello["audioPort"] = Int(boundAudioPort)
+            hello["audioToken"] = token
+        }
         // Additive: decode ceiling (PROTOCOL.md 6.5) — ask for the full
         // desktop but a stream no larger than this machine can decode.
         if let maxEncodeWide, let maxEncodeHigh {
@@ -996,10 +1058,14 @@ final class StreamReceiver: ObservableObject {
         lastAdvertisedAddrs = addrs
         // A provisional hello goes to a candidate while the old connection is
         // still active; it must not change bookkeeping for that live session.
-        if connection === conn { cursorPortAnnounced = announcesCursorPort }
+        if connection === conn {
+            cursorPortAnnounced = announcesCursorPort
+            audioPortAnnounced = boundAudioPort != nil
+        }
         sendControl(hello, on: conn)
         let power = hello["power"] as? [String] ?? []
         Log.info("hello sent\(announcesCursorPort ? " (cursorPort \(cursorPort))" : "")"
+                 + (boundAudioPort.map { " (audioPort \($0))" } ?? "")
                  + (power.isEmpty ? "" : " power \(power.joined(separator: ","))"))
     }
 
@@ -1572,6 +1638,10 @@ final class StreamReceiver: ObservableObject {
     }
 
     private func setConnected(_ value: Bool) {
+        if !value {
+            audioPortAnnounced = false
+            audioChannel.endSession()
+        }
         DispatchQueue.main.async {
             self.connected = value
             if !value {

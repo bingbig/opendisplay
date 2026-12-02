@@ -142,7 +142,8 @@ the floor once a force-capable build has spread.
 **Supported:**
 
 - **Additive changes are free and default.** New optional `hello`/`welcome`
-  fields and new message types, gated on the peer's `pv`. Both apps already
+  fields and new message types, gated on the peer's `pv` (or on an explicit
+  capability offer such as `hello.cursorPort` or `hello.audioPort`). Both apps already
   log-and-ignore unknown message types and tolerate missing optional fields, so
   additive changes never break an older peer.
 - Mac supports iOS receivers **≥ N releases back** — _N is TBD (see open

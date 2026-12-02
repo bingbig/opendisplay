@@ -28,6 +28,13 @@ final class ReceiverController: ObservableObject {
     // icon, status bar): a sender is connected / frames are on screen.
     @Published private(set) var connected = false
     @Published private(set) var streaming = false
+    @Published var playAudio: Bool = UserDefaults.standard.object(forKey: "playAudio") == nil
+        ? true : UserDefaults.standard.bool(forKey: "playAudio") {
+        didSet {
+            UserDefaults.standard.set(playAudio, forKey: "playAudio")
+            receiver?.setAudioEnabled(playAudio)
+        }
+    }
 
     var active: Bool { receiver != nil }
 
@@ -69,6 +76,7 @@ final class ReceiverController: ObservableObject {
         let saved = UserDefaults.standard.string(forKey: "receiverName")
         receiver.serviceName = (saved?.isEmpty == false) ? saved! : fallbackName
         announcePanel(to: receiver)
+        receiver.setAudioEnabled(playAudio)
         receiver.powerActions = PowerControl.supported
         receiver.onPowerAction = { [weak self] action in self?.perform(action) }
         self.receiver = receiver

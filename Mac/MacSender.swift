@@ -68,8 +68,11 @@ final class MacSender: NSObject, SCStreamOutput {
     // not a delta — repeated bumps in one session must not accumulate into
     // an offset nothing ever validated.
     @MainActor var onDisplayIdentityBumped: ((UInt32) -> Void)?
+    // Fired when confirmed audio side-channel delivery transitions on or off.
+    @MainActor var onAudioStreaming: ((Bool) -> Void)?
 
     private var stream: SCStream?
+    private let audioSender = AudioSender()
     private let streamStopDelegate = StreamStopDelegate()
     // Never reconfigured, only replaced: capture and the timers read it on
     // `queue` while setup, reconfigure and stop() swap it from other threads.
@@ -369,10 +372,21 @@ final class MacSender: NSObject, SCStreamOutput {
     #endif
     /// Bitrate the encoder was configured with; refinement restores it.
     private var baseBitrate = 0
+    private var streamAudioStorage: Bool
+    private var activeStreamCapturesAudioStorage = false
+    private var streamAudioEnabled: Bool {
+        get { pipelineLock.lock(); defer { pipelineLock.unlock() }; return streamAudioStorage }
+        set { pipelineLock.lock(); streamAudioStorage = newValue; pipelineLock.unlock() }
+    }
+    private var activeStreamCapturesAudio: Bool {
+        get { pipelineLock.lock(); defer { pipelineLock.unlock() }; return activeStreamCapturesAudioStorage }
+        set { pipelineLock.lock(); activeStreamCapturesAudioStorage = newValue; pipelineLock.unlock() }
+    }
 
     init(transport: SenderTransport, name: String, mode: CaptureMode,
          quality: StreamQuality = .best, displaySerial: UInt32 = 0x0001,
-         identityOffset: UInt32 = 0, awaitingWake: Bool = false) {
+         identityOffset: UInt32 = 0, awaitingWake: Bool = false,
+         streamAudio: Bool = false) {
         self.transport = transport
         self.endpointName = name
         self.mode = mode
@@ -380,9 +394,26 @@ final class MacSender: NSObject, SCStreamOutput {
         self.displaySerial = displaySerial
         self.baseIdentityOffset = identityOffset
         self.awaitingWake = awaitingWake
+        self.streamAudioStorage = streamAudio
         super.init()
         streamStopDelegate.onStop = { [weak self] stream, error in
             self?.streamDidStop(stream, error: error)
+        }
+        audioSender.onActiveStateChanged = { [weak self] active in
+            Task { @MainActor in self?.onAudioStreaming?(active) }
+        }
+    }
+
+    func setStreamAudio(_ enabled: Bool) {
+        guard streamAudioEnabled != enabled else { return }
+        streamAudioEnabled = enabled
+        queue.async { [weak self] in
+            guard let self, !self.stopped else { return }
+            self.configureAudioChannel(for: self.lastHello)
+            let wantsCapture = enabled && (self.lastHello?.audioPort != nil)
+            if self.stream != nil, wantsCapture != self.activeStreamCapturesAudio {
+                self.scheduleReconfigure()
+            }
         }
     }
 
@@ -950,14 +981,20 @@ final class MacSender: NSObject, SCStreamOutput {
                 return
             }
             guard let pending = lastHello,
-                  streamSelectionInputsChanged(from: target, to: pending) || canvasNeedsRebuild else { return }
+                  streamSelectionInputsChanged(from: target, to: pending)
+                    || canvasNeedsRebuild
+                    || ((streamAudioEnabled && pending.audioPort != nil) != activeStreamCapturesAudio)
+            else { return }
             // A burst that outlasts a pass (a Stage Manager drag) settles
             // first, as in scheduleReconfigure: every pass rebuilds the
             // display and can rearrange the Mac's windows, so jumping to each
             // newest hello would rebuild at sizes the user only passes through.
             await waitForSelectionToSettle()
             guard let latest = lastHello,
-                  streamSelectionInputsChanged(from: target, to: latest) || canvasNeedsRebuild else { return }
+                  streamSelectionInputsChanged(from: target, to: latest)
+                    || canvasNeedsRebuild
+                    || ((streamAudioEnabled && latest.audioPort != nil) != activeStreamCapturesAudio)
+            else { return }
             canvasNeedsRebuild = false
             target = latest
         }
@@ -1001,7 +1038,9 @@ final class MacSender: NSObject, SCStreamOutput {
         // nothing the policy reads keeps the display as it is.
         let desktopChanged = mode == .extend
             && desktopPlan(for: old) != desktopPlan(for: new)
-        return receiverConstraintsChanged || desktopChanged
+        let audioCaptureChanged = streamAudioEnabled
+            && ((old.audioPort != nil) != (new.audioPort != nil))
+        return receiverConstraintsChanged || desktopChanged || audioCaptureChanged
     }
 
     /// Apply a rotated mode when needed and restart the capture/encoder pieces.
@@ -1317,6 +1356,13 @@ final class MacSender: NSObject, SCStreamOutput {
         // the encoder for ~13ms — headroom prevents SCK starvation drops.
         config.queueDepth = 8
         config.showsCursor = !localCursor
+        let capturesAudio = streamAudioEnabled && info.audioPort != nil && info.audioToken?.isEmpty == false
+        if capturesAudio {
+            config.capturesAudio = true
+            config.sampleRate = AudioWire.sampleRate
+            config.channelCount = AudioWire.channels
+            config.excludesCurrentProcessAudio = true
+        }
 
         try Task.checkCancellation()
         guard !stopped else { throw CancellationError() }
@@ -1351,12 +1397,19 @@ final class MacSender: NSObject, SCStreamOutput {
         let stream = SCStream(filter: filter, configuration: config, delegate: streamStopDelegate)
         do {
             try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
+            if capturesAudio {
+                try stream.addStreamOutput(audioSender, type: .audio, sampleHandlerQueue: audioSender.queue)
+            }
             self.stream = stream
+            self.activeStreamCapturesAudio = capturesAudio
             try await stream.startCapture()
         } catch {
             // Don't hold the new encoder (and its ~170 MB) for a capture that
             // never started, unless an overlapping start already replaced it.
-            if self.stream === stream { self.stream = nil }
+            if self.stream === stream {
+                self.stream = nil
+                self.activeStreamCapturesAudio = false
+            }
             encoderReference.invalidate(ifCurrent: ownEncoder)
             throw error
         }
@@ -1382,6 +1435,7 @@ final class MacSender: NSObject, SCStreamOutput {
         queue.async {
             self.captureRecoveryFailures = 0
             self.waitingForConsole = false
+            self.configureAudioChannel(for: self.lastHello)
         }
         Log.info("capture started: \(pixelsWide)x\(pixelsHigh) display \(display.displayID) generation \(generation) mode \(mode.rawValue) localCursor=\(localCursor)")
         let kind = lastHello?.kind ?? "device"
@@ -1404,6 +1458,8 @@ final class MacSender: NSObject, SCStreamOutput {
         cursorImageTimer = nil
         stream?.stopCapture { _ in }
         stream = nil
+        activeStreamCapturesAudio = false
+        audioSender.stop()
         connection?.cancel()
         connection = nil
         // Cursor-channel state is confined to `queue` (the 120Hz poll and the
@@ -1455,6 +1511,7 @@ final class MacSender: NSObject, SCStreamOutput {
             self.connection?.cancel()
             self.connection = nil
             self.closeCursorChannel()
+            self.audioSender.resetConnection()
             self.stopUpgradeProbing()
             self.pendingSends = 0
             self.encoder?.forgetInFlight()
@@ -1935,6 +1992,7 @@ final class MacSender: NSObject, SCStreamOutput {
         stopUpgradeProbing()
         dialGeneration += 1   // a redial in flight must not clobber this
         closeCursorChannel()  // rebuilt from the next hello on the new path
+        audioSender.resetConnection()
         // Close the video gate before publishing the new socket. Encoded
         // callbacks deliver on `queue` and carry the old connection generation,
         // so anything already in flight is either sent on WiFi before this
@@ -2183,6 +2241,7 @@ final class MacSender: NSObject, SCStreamOutput {
         connection?.cancel()
         connection = nil
         closeCursorChannel()   // rebuilt from the next hello
+        audioSender.resetConnection()
         pendingSends = 0
         encoder?.forgetInFlight()
         queue.asyncAfter(deadline: .now() + 1.0) { [weak self] in
@@ -2458,6 +2517,27 @@ final class MacSender: NSObject, SCStreamOutput {
         oldConnection?.cancel()
     }
 
+    /// Connect or update the TCP system-audio side channel (must run on `queue`).
+    private func configureAudioChannel(for info: PhoneInfo?) {
+        guard case .tcp = transport,
+              let conn = connection, connectionReady,
+              activeStreamCapturesAudio,
+              let info,
+              let port = info.audioPort,
+              let token = info.audioToken, !token.isEmpty else {
+            audioSender.resetConnection()
+            return
+        }
+        let host: NWEndpoint.Host? = if case .hostPort(let remoteHost, _)? = conn.currentPath?.remoteEndpoint {
+            remoteHost
+        } else if case .tcp(.hostPort(let targetHost, _)) = transport {
+            targetHost
+        } else {
+            nil
+        }
+        audioSender.configure(host: host, port: port, token: token, enabled: streamAudioEnabled)
+    }
+
     private func pollCursorImage() {
         // Display size read LIVE, not snapshotted at capture start: the
         // HiDPI mode settles (and macOS re-flips it) asynchronously, and a
@@ -2573,6 +2653,7 @@ final class MacSender: NSObject, SCStreamOutput {
                 } else {
                     closeCursorChannel()
                 }
+                configureAudioChannel(for: info)
                 let addrs = info.addrs ?? []
                 if addrs != peerAddrs {
                     let firstHello = peerAddrs.isEmpty
@@ -3167,10 +3248,14 @@ final class MacSender: NSObject, SCStreamOutput {
         pipelineLock.lock()
         captureGeneration &+= 1
         activeStreamConfiguration = nil
+        activeStreamCapturesAudioStorage = false
         frameRateLimiter = FrameRateLimiter(framesPerSecond: 60)
         pipelineLock.unlock()
         captureDisplayID = 0
-        queue.async { self.captureSourceCheck = CaptureSourceCheck() }
+        queue.async {
+            self.captureSourceCheck = CaptureSourceCheck()
+            self.audioSender.resetConnection()
+        }
         if discardingLastFrame {
             lastPixelBuffer = nil
             lastCaptureAt = .distantPast

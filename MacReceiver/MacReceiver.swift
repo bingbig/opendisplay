@@ -35,15 +35,31 @@ final class ReceiverController: ObservableObject {
             receiver?.setAudioEnabled(playAudio)
         }
     }
+    @Published var autoFullscreen: Bool = FullscreenPreference().wantsFullscreen {
+        didSet {
+            fullscreenPreference.wantsFullscreen = autoFullscreen
+        }
+    }
+    @Published var launchAtLogin: Bool = LaunchAtLoginController().isEnabled {
+        didSet {
+            guard launchAtLogin != launchAtLoginController.isEnabled else { return }
+            if !launchAtLoginController.setEnabled(launchAtLogin) {
+                launchAtLogin = launchAtLoginController.isEnabled
+            }
+        }
+    }
 
     var active: Bool { receiver != nil }
 
     private var window: NSWindow?
     private var cancellables = Set<AnyCancellable>()
     private var sleepActivity: NSObjectProtocol?
+    private var systemAudioController: SystemAudioController?
+    private var displayBrightnessController: DisplayBrightnessController?
     private var screenObserver: NSObjectProtocol?
     private var screenSleepObservers: [NSObjectProtocol] = []
     private let fullscreenPreference = FullscreenPreference()
+    private let launchAtLoginController = LaunchAtLoginController()
     private var windowObservers: [NSObjectProtocol] = []
     private var windowCloseTimer: DispatchWorkItem?
 
@@ -77,6 +93,33 @@ final class ReceiverController: ObservableObject {
         receiver.serviceName = (saved?.isEmpty == false) ? saved! : fallbackName
         announcePanel(to: receiver)
         receiver.setAudioEnabled(playAudio)
+        let audioControl = SystemAudioController()
+        audioControl.onSoftwareGainChange = { [weak receiver] volume, muted in
+            receiver?.audioPlayer.setSoftwareGain(volume: volume, muted: muted)
+        }
+        audioControl.onStateChanged = { [weak receiver] state in
+            receiver?.notifyAudioControlChanged(state)
+        }
+        audioControl.start()
+        self.systemAudioController = audioControl
+        receiver.audioControlProvider = { [weak audioControl] in
+            audioControl?.currentState()
+        }
+        receiver.onAudioControlRequest = { [weak audioControl] volume, muted in
+            audioControl?.apply(volume: volume, muted: muted)
+        }
+        let brightnessControl = DisplayBrightnessController()
+        brightnessControl.onStateChanged = { [weak receiver] state in
+            receiver?.notifyDisplayControlChanged(state)
+        }
+        brightnessControl.start()
+        self.displayBrightnessController = brightnessControl
+        receiver.displayControlProvider = { [weak brightnessControl] in
+            brightnessControl?.currentState()
+        }
+        receiver.onDisplayControlRequest = { [weak brightnessControl] brightness in
+            brightnessControl?.apply(brightness: brightness)
+        }
         receiver.powerActions = PowerControl.supported
         receiver.onPowerAction = { [weak self] action in self?.perform(action) }
         self.receiver = receiver
@@ -150,6 +193,10 @@ final class ReceiverController: ObservableObject {
         screenSleepObservers = []
         receiver.stop(completion: completion)
         self.receiver = nil
+        systemAudioController?.stop()
+        systemAudioController = nil
+        displayBrightnessController?.stop()
+        displayBrightnessController = nil
         connected = false
         streaming = false
         closeWindow()
@@ -304,9 +351,14 @@ final class ReceiverController: ObservableObject {
         NSApp.activate(ignoringOtherApps: true)
         // Only a freshly built window takes the preference: an existing one
         // is already where the user put it, and toggling it mid-animation
-        // would undo the transition.
-        if created, fullscreenPreference.wantsFullscreen, let window {
-            window.toggleFullScreen(nil)
+        // would undo the transition. Defer one runloop turn so activation and
+        // window ordering finish before AppKit begins the fullscreen transition.
+        if created, autoFullscreen, let window {
+            DispatchQueue.main.async { [weak window] in
+                guard let window, window.isVisible,
+                      !window.styleMask.contains(.fullScreen) else { return }
+                window.toggleFullScreen(nil)
+            }
         }
     }
 
@@ -345,8 +397,12 @@ final class ReceiverController: ObservableObject {
             }
         }
         windowObservers = [
-            observe(NSWindow.didEnterFullScreenNotification) { $0.fullscreenPreference.wantsFullscreen = true },
-            observe(NSWindow.didExitFullScreenNotification) { $0.fullscreenPreference.wantsFullscreen = false },
+            observe(NSWindow.didEnterFullScreenNotification) {
+                $0.autoFullscreen = true
+            },
+            observe(NSWindow.didExitFullScreenNotification) {
+                $0.autoFullscreen = false
+            },
             observe(NSWindow.willCloseNotification) {
                 $0.stopObservingWindow()
                 $0.window = nil
@@ -405,6 +461,8 @@ final class ReceiverVideoView: NSView {
     private weak var receiver: StreamReceiver?
     private let displayLayer: AVSampleBufferDisplayLayer
     private var videoSizeObserver: AnyCancellable?
+    private var screensaverObserver: AnyCancellable?
+    private var screensaverActive = false
 
     private let cursorLayer: CALayer = {
         let layer = CALayer()
@@ -449,6 +507,16 @@ final class ReceiverVideoView: NSView {
         videoSizeObserver = receiver.$videoSize
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in self?.needsLayout = true }
+        screensaverObserver = receiver.$screensaverMode
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] mode in
+                guard let self else { return }
+                self.screensaverActive = (mode != nil)
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                self.cursorLayer.isHidden = self.screensaverActive || !self.cursorVisible || self.cursorLayer.contents == nil
+                CATransaction.commit()
+            }
 
         // The shared perf HUD (same as iOS), toggled by "showAnalytics".
         // Sized with autoresizing, not Auto Layout: an NSHostingView reports
@@ -493,7 +561,7 @@ final class ReceiverVideoView: NSView {
         cursorVisible = visible
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        cursorLayer.isHidden = !visible || cursorLayer.contents == nil
+        cursorLayer.isHidden = screensaverActive || !visible || cursorLayer.contents == nil
         updateCursorLayout()
         CATransaction.commit()
     }
@@ -506,7 +574,7 @@ final class ReceiverVideoView: NSView {
         // layer unit coords run bottom-up — flip y once here.
         cursorLayer.anchorPoint = CGPoint(x: anchor.x, y: 1 - anchor.y)
         cursorNormSize = normSize
-        cursorLayer.isHidden = !cursorVisible
+        cursorLayer.isHidden = screensaverActive || !cursorVisible
         updateCursorLayout()
         CATransaction.commit()
     }
@@ -545,13 +613,17 @@ struct ReceiverPerfOverlay: View {
     @AppStorage("showAnalytics") private var showAnalytics = false
 
     var body: some View {
-        if showAnalytics {
-            VStack {
-                Spacer()
-                PerfOverlay(stats: receiver.perf, videoSize: receiver.videoSize)
-                    .padding(.bottom, 10)
+        ZStack {
+            if let mode = receiver.screensaverMode {
+                ScreensaverView(mode: mode)
+            } else if showAnalytics {
+                VStack {
+                    Spacer()
+                    PerfOverlay(stats: receiver.perf, videoSize: receiver.videoSize)
+                        .padding(.bottom, 10)
+                }
+                .allowsHitTesting(false)
             }
-            .allowsHitTesting(false)
         }
     }
 }

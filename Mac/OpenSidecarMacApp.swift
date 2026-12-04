@@ -152,10 +152,83 @@ final class DeviceSession: ObservableObject, Identifiable {
     // rather than WiFi — reported by the sender once connected.
     @Published var wired = false
     @Published var audioStreaming = false
+    @Published var remoteAudioControlSupported = false
+    @Published var remoteVolume: Double = 0.5
+    @Published var remoteMuted: Bool = false
+    @Published var remoteDisplayControlSupported = false
+    @Published var remoteBrightness: Double = 0.7
+    private var lastRemoteVolumeSend = Date.distantPast
+    private var isDraggingVolume = false
+    private var lastRemoteBrightnessSend = Date.distantPast
+    private var isDraggingBrightness = false
 
     var transportLabel: String {
         let base = onUSB ? "USB" : wired ? "Cable" : "WiFi"
         return audioStreaming ? "\(base) · Audio" : base
+    }
+
+    func applyRemoteAudioControl(_ state: AudioControlState) {
+        remoteAudioControlSupported = true
+        guard !isDraggingVolume else { return }
+        if abs(remoteVolume - state.volume) >= 0.005 {
+            remoteVolume = state.volume
+        }
+        if remoteMuted != state.muted {
+            remoteMuted = state.muted
+        }
+    }
+
+    func setVolumeEditing(_ editing: Bool) {
+        let wasEditing = isDraggingVolume
+        isDraggingVolume = editing
+        if wasEditing && !editing {
+            lastRemoteVolumeSend = Date()
+            sender.setRemoteAudio(volume: remoteVolume, muted: remoteMuted)
+        }
+    }
+
+    func updateRemoteVolume(_ volume: Double) {
+        let clamped = AudioControlState.clampVolume(volume)
+        remoteVolume = clamped
+        let shouldUnmute = remoteMuted && clamped > 0.001
+        if shouldUnmute { remoteMuted = false }
+        let now = Date()
+        if shouldUnmute || now.timeIntervalSince(lastRemoteVolumeSend) >= 0.035 {
+            lastRemoteVolumeSend = now
+            sender.setRemoteAudio(volume: clamped, muted: shouldUnmute ? false : nil)
+        }
+    }
+
+    func toggleRemoteMute() {
+        remoteMuted.toggle()
+        sender.setRemoteAudio(volume: nil, muted: remoteMuted)
+    }
+
+    func applyRemoteDisplayControl(_ state: DisplayControlState) {
+        remoteDisplayControlSupported = true
+        guard !isDraggingBrightness else { return }
+        if abs(remoteBrightness - state.brightness) >= 0.008 {
+            remoteBrightness = state.brightness
+        }
+    }
+
+    func setBrightnessEditing(_ editing: Bool) {
+        let wasEditing = isDraggingBrightness
+        isDraggingBrightness = editing
+        if wasEditing && !editing {
+            lastRemoteBrightnessSend = Date()
+            sender.setRemoteBrightness(remoteBrightness)
+        }
+    }
+
+    func updateRemoteBrightness(_ brightness: Double) {
+        let clamped = DisplayControlState.clampBrightness(brightness)
+        remoteBrightness = clamped
+        let now = Date()
+        if now.timeIntervalSince(lastRemoteBrightnessSend) >= 0.04 {
+            lastRemoteBrightnessSend = now
+            sender.setRemoteBrightness(clamped)
+        }
     }
 
     // The Display size control (extend only): the choice for this device
@@ -244,6 +317,7 @@ final class SenderController: ObservableObject {
             LocalAudioMuteController.shared.setMuteEnabled(muteLocalAudio)
         }
     }
+    let screensaver = IdleScreensaverController()
 
     var running: Bool { !sessions.isEmpty }
 
@@ -321,6 +395,15 @@ final class SenderController: ObservableObject {
 
     init() {
         LocalAudioMuteController.shared.setMuteEnabled(muteLocalAudio)
+        screensaver.hasActiveSessions = { [weak self] in
+            !(self?.sessions.isEmpty ?? true)
+        }
+        screensaver.virtualDisplayIDs = { [weak self] in
+            Set(self?.sessions.compactMap { $0.sender.currentVirtualDisplayID } ?? [])
+        }
+        screensaver.onBroadcastMode = { [weak self] mode in
+            self?.sessions.forEach { $0.sender.setScreensaverMode(mode) }
+        }
         startBrowsing()
         usbWatcher = UsbmuxDeviceWatcher { [weak self] devices in
             self?.usbmuxDevices = devices
@@ -781,6 +864,16 @@ final class SenderController: ObservableObject {
                     + (power.isEmpty ? "none" : power.map(\.rawValue).joined(separator: ",")))
                 session.powerActions = power
             }
+            if let audioControl = info.audioControlState {
+                session.applyRemoteAudioControl(audioControl)
+            } else {
+                session.remoteAudioControlSupported = false
+            }
+            if let displayControl = info.displayControlState {
+                session.applyRemoteDisplayControl(displayControl)
+            } else {
+                session.remoteDisplayControlSupported = false
+            }
             if case .usb(let udid?) = session.target, let installID = info.id {
                 self.installIDByUDID[udid] = installID
             }
@@ -836,6 +929,15 @@ final class SenderController: ObservableObject {
             guard let session else { return }
             session.audioStreaming = active
             LocalAudioMuteController.shared.setSessionAudioActive(sessionID: session.id, active: active)
+        }
+        sender.onAudioControl = { [weak session] state in
+            session?.applyRemoteAudioControl(state)
+        }
+        sender.onDisplayControl = { [weak session] state in
+            session?.applyRemoteDisplayControl(state)
+        }
+        if let activeScreensaver = screensaver.activeMode {
+            sender.setScreensaverMode(activeScreensaver)
         }
         sender.onPeerClosed = { [weak self, weak session] in
             // The receiver app quit — a deliberate goodbye, so no reconnect
@@ -1148,6 +1250,8 @@ struct ContentView: View {
                         .foregroundStyle(.secondary)
                 }
 
+                ScreensaverSettingsView(screensaver: controller.screensaver)
+
                 VStack(alignment: .leading, spacing: 4) {
                     Picker("Show app in", selection: $controller.presentation) {
                         ForEach(AppPresentation.allCases, id: \.self) { p in
@@ -1218,6 +1322,13 @@ struct ContentView: View {
                     .font(.callout)
                     .lineLimit(1)
                 Spacer()
+                Button {
+                    controller.screensaver.startScreensaverNow()
+                } label: {
+                    Image(systemName: "moon.stars.fill")
+                }
+                .controlSize(.small)
+                .help("Start screensaver now (keeps background tasks running)")
                 // Support affordance: bug reports are much easier to act on
                 // with the log attached, and users shouldn't have to be told a
                 // filesystem path to find it.
@@ -1288,54 +1399,152 @@ struct SessionRow: View {
         return .orange
     }
 
+    private var volumeIconName: String {
+        if session.remoteMuted || session.remoteVolume <= 0.001 {
+            return "speaker.slash.fill"
+        }
+        if session.remoteVolume < 0.34 { return "speaker.wave.1.fill" }
+        if session.remoteVolume < 0.67 { return "speaker.wave.2.fill" }
+        return "speaker.wave.3.fill"
+    }
+
     var body: some View {
-        HStack(alignment: .firstTextBaseline) {
-            Circle()
-                .fill(statusColor)
-                .frame(width: 9, height: 9)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title)
-                Text("\(session.transportLabel) · \(session.status)")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(2)
-            }
-            Spacer()
-            // A live session recovers on its own (liveness watchdog, redial,
-            // transport failover), so only a failed start gets a button.
-            if session.failed {
-                Button("Retry") { controller.retry(session) }
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .firstTextBaseline) {
+                Circle()
+                    .fill(statusColor)
+                    .frame(width: 9, height: 9)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title)
+                    Text("\(session.transportLabel) · \(session.status)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                }
+                Spacer()
+                // A live session recovers on its own (liveness watchdog, redial,
+                // transport failover), so only a failed start gets a button.
+                if session.failed {
+                    Button("Retry") { controller.retry(session) }
+                        .controlSize(.small)
+                        .help("Start this connection over")
+                }
+                if session.powerActions.contains(.shutdown) {
+                    Button {
+                        confirmingShutdown = true
+                    } label: {
+                        Image(systemName: "power")
+                    }
                     .controlSize(.small)
-                    .help("Start this connection over")
+                    .help("Shut down \(title)")
+                    .confirmationDialog("Shut down \(title) now?", isPresented: $confirmingShutdown) {
+                        Button("Shut Down", role: .destructive) { session.sender.requestPower(.shutdown) }
+                    } message: {
+                        Text("Apps on it with unsaved changes can still stop the shutdown.")
+                    }
+                }
+                if !session.displaySizeOutcomes.isEmpty {
+                    Button {
+                        choosingDisplaySize = true
+                    } label: {
+                        Image(systemName: "arrow.up.left.and.arrow.down.right")
+                    }
+                    .controlSize(.small)
+                    .help("Display size of \(title)")
+                    .popover(isPresented: $choosingDisplaySize, arrowEdge: .bottom) {
+                        DisplaySizePicker(session: session)
+                    }
+                }
+                Button("Disconnect") { controller.disconnect(session) }
+                    .controlSize(.small)
             }
-            if session.powerActions.contains(.shutdown) {
+
+            if session.remoteAudioControlSupported {
+                HStack(spacing: 8) {
+                    Button {
+                        session.toggleRemoteMute()
+                    } label: {
+                        Image(systemName: volumeIconName)
+                            .frame(width: 16)
+                    }
+                    .buttonStyle(.borderless)
+                    .help(session.remoteMuted ? "Unmute \(title)" : "Mute \(title)")
+
+                    Slider(
+                        value: Binding(
+                            get: { session.remoteVolume },
+                            set: { session.updateRemoteVolume($0) }),
+                        in: 0...1,
+                        onEditingChanged: { editing in
+                            session.setVolumeEditing(editing)
+                        }
+                    )
+                    .controlSize(.small)
+                    .help("System volume on \(title)")
+
+                    Text("\(Int((session.remoteMuted ? 0 : session.remoteVolume * 100).rounded()))%")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .frame(width: 34, alignment: .trailing)
+                }
+                .padding(.leading, 16)
+            }
+
+            if session.remoteDisplayControlSupported {
+                HStack(spacing: 8) {
+                    Image(systemName: session.remoteBrightness < 0.5 ? "sun.min.fill" : "sun.max.fill")
+                        .foregroundStyle(.secondary)
+                        .frame(width: 16)
+
+                    Slider(
+                        value: Binding(
+                            get: { session.remoteBrightness },
+                            set: { session.updateRemoteBrightness($0) }),
+                        in: 0...1,
+                        onEditingChanged: { editing in
+                            session.setBrightnessEditing(editing)
+                        }
+                    )
+                    .controlSize(.small)
+                    .help("Screen brightness on \(title)")
+
+                    Text("\(Int((session.remoteBrightness * 100).rounded()))%")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .frame(width: 34, alignment: .trailing)
+                }
+                .padding(.leading, 16)
+            }
+        }
+    }
+}
+
+@MainActor
+private struct ScreensaverSettingsView: View {
+    @ObservedObject var screensaver: IdleScreensaverController
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Toggle("Idle screensaver", isOn: $screensaver.enabled)
+            if screensaver.enabled {
+                Picker("Start after", selection: $screensaver.idleMinutes) {
+                    ForEach(IdleScreensaverController.idleMinuteOptions, id: \.self) { mins in
+                        Text("\(mins) min").tag(mins)
+                    }
+                }
+            }
+            HStack {
                 Button {
-                    confirmingShutdown = true
+                    screensaver.startScreensaverNow()
                 } label: {
-                    Image(systemName: "power")
+                    Label("Start Screensaver", systemImage: "moon.stars.fill")
                 }
                 .controlSize(.small)
-                .help("Shut down \(title)")
-                .confirmationDialog("Shut down \(title) now?", isPresented: $confirmingShutdown) {
-                    Button("Shut Down", role: .destructive) { session.sender.requestPower(.shutdown) }
-                } message: {
-                    Text("Apps on it with unsaved changes can still stop the shutdown.")
-                }
+                Spacer()
             }
-            if !session.displaySizeOutcomes.isEmpty {
-                Button {
-                    choosingDisplaySize = true
-                } label: {
-                    Image(systemName: "arrow.up.left.and.arrow.down.right")
-                }
-                .controlSize(.small)
-                .help("Display size of \(title)")
-                .popover(isPresented: $choosingDisplaySize, arrowEdge: .bottom) {
-                    DisplaySizePicker(session: session)
-                }
-            }
-            Button("Disconnect") { controller.disconnect(session) }
-                .controlSize(.small)
+            Text("Shows a low-power dark floating clock while keeping background tasks awake. Any key or mouse input wakes straight back to your desktop.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
         }
     }
 }

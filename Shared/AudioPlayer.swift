@@ -14,9 +14,22 @@ final class AudioPlayer {
     private var sourceNode: AVAudioSourceNode?
     private var configObserver: NSObjectProtocol?
     private var desiredRunning = false
+    private var softwareGain: Float = 1.0
 
     init(ringBuffer: AudioRingBuffer = AudioRingBuffer()) {
         self.ringBuffer = ringBuffer
+    }
+
+    /// Adjust the player's mixer output gain (used as a fallback when a
+    /// receiver's output hardware does not expose CoreAudio volume controls).
+    func setSoftwareGain(volume: Float, muted: Bool) {
+        let clamped = min(max(volume.isFinite ? volume : 0, 0), 1)
+        let target: Float = muted ? 0 : clamped
+        controlQueue.async { [weak self] in
+            guard let self else { return }
+            self.softwareGain = target
+            self.engine?.mainMixerNode.outputVolume = target
+        }
     }
 
     deinit {
@@ -96,6 +109,7 @@ final class AudioPlayer {
         let eng = AVAudioEngine()
         eng.attach(node)
         eng.connect(node, to: eng.mainMixerNode, format: format)
+        eng.mainMixerNode.outputVolume = softwareGain
         eng.prepare()
 
         do {

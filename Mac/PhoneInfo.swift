@@ -26,6 +26,8 @@ struct PhoneInfo: Decodable {
     let audioPort: Int?   // TCP port for the system-audio side channel
                           // (PROTOCOL.md 6.8); absent = receiver takes no audio
     let audioToken: String? // per-session token required in audioHello
+    let audioControl: AudioControlInfo? // receiver host volume/mute (PROTOCOL.md 6.9)
+    let displayControl: DisplayControlInfo? // receiver panel brightness (PROTOCOL.md 6.11)
 
     var kind: String { device ?? "device" }
     var protocolVersion: Int { pv ?? WireProtocol.assumedWhenAbsent }
@@ -43,6 +45,58 @@ struct PhoneInfo: Decodable {
     var legacyFacts: PanelFacts {
         PanelFacts(pixelsWide: pixelsWide, pixelsHigh: pixelsHigh, scale: 2,
                    pointsWide: nil, pointsHigh: nil)
+    }
+
+    var audioControlState: AudioControlState? { audioControl?.state }
+    var displayControlState: DisplayControlState? { displayControl?.state }
+}
+
+/// `hello.displayControl` as sent. Decoding never fails the hello.
+struct DisplayControlInfo: Decodable, Equatable {
+    let brightness: Double?
+
+    private enum CodingKeys: String, CodingKey {
+        case brightness
+    }
+
+    init(brightness: Double?) {
+        self.brightness = brightness
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try? decoder.container(keyedBy: CodingKeys.self)
+        brightness = (try? c?.decodeIfPresent(Double.self, forKey: .brightness)) ?? nil
+    }
+
+    var state: DisplayControlState? {
+        guard let brightness, brightness.isFinite else { return nil }
+        return DisplayControlState(brightness: brightness)
+    }
+}
+
+/// `hello.audioControl` as sent. Decoding never fails the hello.
+struct AudioControlInfo: Decodable, Equatable {
+    let volume: Double?
+    let muted: Bool?
+
+    private enum CodingKeys: String, CodingKey {
+        case volume, muted
+    }
+
+    init(volume: Double?, muted: Bool?) {
+        self.volume = volume
+        self.muted = muted
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try? decoder.container(keyedBy: CodingKeys.self)
+        volume = (try? c?.decodeIfPresent(Double.self, forKey: .volume)) ?? nil
+        muted = (try? c?.decodeIfPresent(Bool.self, forKey: .muted)) ?? nil
+    }
+
+    var state: AudioControlState? {
+        guard let volume, volume.isFinite, let muted else { return nil }
+        return AudioControlState(volume: volume, muted: muted)
     }
 }
 

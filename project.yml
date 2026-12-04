@@ -166,6 +166,7 @@ targets:
       - Mac/VideoEncoder.swift
       - Mac/AudioSender.swift
       - Mac/LocalAudioMuteController.swift
+      - Mac/IdleScreensaverController.swift
       - Mac/MacSender.swift
       - Mac/VirtualDisplay.swift
       - Mac/InputInjector.swift
@@ -173,13 +174,19 @@ targets:
       - Mac/TestPatternWindow.swift
       - Shared/AppStore.swift
       - Shared/Protocol.swift
+      - Shared/ScreensaverView.swift
       - Shared/AudioProtocol.swift
       - Shared/AudioRingBuffer.swift
       - Shared/AudioPlayer.swift
       - Shared/AudioReceiverChannel.swift
       - Shared/DirectCable.swift
+      - Shared/IdleFrameDumper.swift
+      - Shared/StreamReceiver.swift
       - Shared/LogSnapshot.swift
       - MacReceiver/FullscreenPreference.swift
+      - MacReceiver/SystemAudioController.swift
+      - MacReceiver/DisplayBrightnessController.swift
+      - MacReceiver/LaunchAtLoginController.swift
       - iOS/ReceiverPanelGeometry.swift
     settings:
       base:

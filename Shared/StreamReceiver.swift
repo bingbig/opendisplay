@@ -70,6 +70,7 @@ final class StreamReceiver: ObservableObject {
     @Published var fps = 0
     @Published var connected = false
     @Published private(set) var receivingAudio = false
+    @Published private(set) var screensaverMode: ScreensaverMode?
     @Published var videoSize = CGSize.zero   // for touch coordinate mapping
     @Published var perf = PerfStats()
     // Compatibility signal from the connected Mac (issue #132). Nil = no signal.
@@ -115,6 +116,15 @@ final class StreamReceiver: ObservableObject {
     var powerActions: [PowerAction] = []
     /// Called on the main thread once a power action passed the gate.
     var onPowerAction: ((PowerAction) -> Void)?
+    /// Optional host audio control hooks (PROTOCOL.md 6.9). Non-nil on
+    /// platforms that expose system volume/mute control (Mac receiver).
+    var audioControlProvider: (() -> AudioControlState?)?
+    var onAudioControlRequest: ((_ volume: Double?, _ muted: Bool?) -> AudioControlState?)?
+    var audioPlayer: AudioPlayer { audioChannel.player }
+    /// Optional host display brightness hooks (PROTOCOL.md 6.11). Non-nil on
+    /// platforms whose primary screen exposes brightness control (e.g. iMac).
+    var displayControlProvider: (() -> DisplayControlState?)?
+    var onDisplayControlRequest: ((_ brightness: Double) -> DisplayControlState?)?
     private var lastCursorSeq: UInt64 = 0
     // Cursor channel health for the HUD/stats: how many positions landed and
     // how many datagrams never did (sequence gaps + reordered drops). A
@@ -935,6 +945,30 @@ final class StreamReceiver: ObservableObject {
             }
             Log.info("power \(action.rawValue) requested by the sender")
             DispatchQueue.main.async { self.onPowerAction?(action) }
+        case WireMessage.audioControl:
+            guard let handler = onAudioControlRequest else { return }
+            let volume = (obj["volume"] as? NSNumber)?.doubleValue
+            let muted = obj["muted"] as? Bool
+            guard volume != nil || muted != nil else { return }
+            if let updated = handler(volume, muted) {
+                sendAudioControlState(updated)
+            }
+        case WireMessage.displayControl:
+            guard let handler = onDisplayControlRequest,
+                  let brightness = (obj["brightness"] as? NSNumber)?.doubleValue else { return }
+            if let updated = handler(brightness) {
+                sendDisplayControlState(updated)
+            }
+        case WireMessage.screensaver:
+            let active = obj["active"] as? Bool ?? false
+            let mode: ScreensaverMode? = active
+                ? ((obj["mode"] as? String).flatMap(ScreensaverMode.init(rawValue:)) ?? .animate)
+                : nil
+            DispatchQueue.main.async {
+                if self.screensaverMode != mode {
+                    self.screensaverMode = mode
+                }
+            }
         case WireMessage.updateRequired:
             // The Mac refuses this pairing until we update from the App Store.
             let message = obj["message"] as? String
@@ -1036,6 +1070,16 @@ final class StreamReceiver: ObservableObject {
             let token = audioChannel.sessionToken ?? audioChannel.beginSession()
             hello["audioPort"] = Int(boundAudioPort)
             hello["audioToken"] = token
+        }
+        // Additive host audio control (PROTOCOL.md 6.9): advertised only on the
+        // adopted session when the host exposes volume/mute control.
+        if includeCursorPort, let audioState = audioControlProvider?() {
+            hello["audioControl"] = audioState.json
+        }
+        // Additive host display brightness control (PROTOCOL.md 6.11):
+        // advertised only when the primary panel supports brightness control.
+        if includeCursorPort, let displayState = displayControlProvider?() {
+            hello["displayControl"] = displayState.json
         }
         // Additive: decode ceiling (PROTOCOL.md 6.5) — ask for the full
         // desktop but a stream no larger than this machine can decode.
@@ -1637,6 +1681,39 @@ final class StreamReceiver: ObservableObject {
         DispatchQueue.main.async { self.status = text }
     }
 
+    /// Push an updated receiver audio volume/mute snapshot to the connected
+    /// sender (PROTOCOL.md 6.9), e.g. when adjusted locally on the iMac.
+    func notifyAudioControlChanged(_ state: AudioControlState) {
+        queue.async { [weak self] in
+            self?.sendAudioControlState(state)
+        }
+    }
+
+    private func sendAudioControlState(_ state: AudioControlState) {
+        guard connection?.state == .ready else { return }
+        sendControl([
+            "type": WireMessage.audioControl,
+            "volume": state.volume,
+            "muted": state.muted,
+        ])
+    }
+
+    /// Push an updated receiver screen brightness snapshot to the connected
+    /// sender (PROTOCOL.md 6.11), e.g. when adjusted locally on the iMac.
+    func notifyDisplayControlChanged(_ state: DisplayControlState) {
+        queue.async { [weak self] in
+            self?.sendDisplayControlState(state)
+        }
+    }
+
+    private func sendDisplayControlState(_ state: DisplayControlState) {
+        guard connection?.state == .ready else { return }
+        sendControl([
+            "type": WireMessage.displayControl,
+            "brightness": state.brightness,
+        ])
+    }
+
     private func setConnected(_ value: Bool) {
         if !value {
             audioPortAnnounced = false
@@ -1646,6 +1723,7 @@ final class StreamReceiver: ObservableObject {
             self.connected = value
             if !value {
                 self.macProtocolVersion = WireProtocol.assumedWhenAbsent
+                self.screensaverMode = nil
             }
         }
         if !value { setStatus("Ready to connect") }

@@ -431,6 +431,9 @@ section 4.
 | `updateRequired` | pv 2 | `target`, `store`, `message` | Peer must update to continue |
 | `streamConfig` | pv 3 (additive) | `codec`, `width`, `height`, `framesPerSecond` | Selected video operating point |
 | `power` | pv 3 (additive) | `action` | Ask the receiver to power off (6.6) |
+| `audioControl` | pv 3 (additive) | `volume`?, `muted`? | Adjust receiver host volume/mute (6.9) |
+| `screensaver` | pv 3 (additive) | `active`, `mode`? | Toggle receiver idle screensaver / lock screen (6.10) |
+| `displayControl` | pv 3 (additive) | `brightness` | Adjust receiver panel brightness (6.11) |
 
 **`pong`** echoes the `t` from the receiver's `ping` unchanged and adds
 `mt`: milliseconds since the Unix epoch on the sender's clock at the moment
@@ -751,6 +754,64 @@ untouched.
   * bytes `16..18`: `frameCount` (`uint16`, stereo frames in this packet, `1..4800`)
   * bytes `18..20`: `flags` (`uint16`, `0` reserved)
   * bytes `20..`: `frameCount * 4` bytes of interleaved `L, R` `int16` LE samples.
+
+### 6.9 Host audio control (`hello.audioControl`, `audioControl`)
+
+A receiver whose host OS exposes system output volume and mute controls (the
+Mac receiver today) MAY advertise its current state in an adopted session's
+`hello`:
+
+```json
+"audioControl": { "volume": 0.65, "muted": false }
+```
+
+* `volume` is a normalized scalar in `0.0...1.0`; `muted` is a boolean.
+* Provisional `hello` messages sent to unproven newcomers MUST omit
+  `audioControl`.
+* **Sender to receiver**: `{"type":"audioControl","volume":0.5,"muted":false}`
+  (either field MAY be omitted). The receiver clamps `volume` to `0.0...1.0`,
+  applies it to its host output device (or software playback gain fallback when
+  hardware volume is unavailable), and replies with the resulting state.
+* **Receiver to sender**: `{"type":"audioControl","volume":0.5,"muted":false}`
+  whenever the receiver's host volume/mute changes locally or after applying a
+  remote command.
+
+### 6.10 Idle screensaver and lock overlay (`screensaver`)
+
+To protect the receiver's display from burn-in during long idle periods without
+putting either machine to sleep (preserving background tasks), the sender MAY
+send:
+
+* `{"type":"screensaver","active":true,"mode":"animate"}` — display a
+  low-power screensaver animation locally on the receiver while the sender
+  pauses video encoding (liveness pings continue).
+* `{"type":"screensaver","active":true,"mode":"locked"}` — keep the desktop
+  hidden behind a dark lock screen while the sender is at the OS password
+  unlock prompt.
+* `{"type":"screensaver","active":false}` — dismiss the overlay and return to
+  the live video stream.
+
+Receivers MUST clear any active screensaver state when the session disconnects.
+Older receivers ignore unknown `screensaver` control messages.
+
+### 6.11 Host display brightness control (`hello.displayControl`, `displayControl`)
+
+A receiver whose primary display exposes software backlight brightness control
+(e.g. an iMac or MacBook running the Mac receiver) MAY advertise its current
+level in an adopted session's `hello`:
+
+```json
+"displayControl": { "brightness": 0.72 }
+```
+
+* `brightness` is a normalized scalar in `0.0...1.0`.
+* Provisional `hello` messages and receivers whose active display does not
+  support brightness control MUST omit `displayControl`.
+* **Sender to receiver**: `{"type":"displayControl","brightness":0.65}`. The
+  receiver clamps `brightness` to `0.0...1.0`, applies it to the display, and
+  replies with the resulting state.
+* **Receiver to sender**: `{"type":"displayControl","brightness":0.65}` whenever
+  brightness changes locally or after applying a remote command.
 
 ## 7. Coordinate spaces and units
 

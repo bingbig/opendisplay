@@ -24,9 +24,11 @@ struct ReceiverSections: View {
         }
 
         Section {
+            Toggle("Launch at login", isOn: $controller.launchAtLogin)
+            Toggle("Automatically enter full screen", isOn: $controller.autoFullscreen)
             Toggle("Play audio from connected Mac", isOn: $controller.playAudio)
         } footer: {
-            Text("Plays the sending Mac's system audio through this Mac's selected output device.")
+            Text("Starts waiting for connections at login, enters full screen when a stream begins, and plays the sending Mac's system audio.")
         }
 
         Section {

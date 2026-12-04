@@ -36,12 +36,63 @@ enum WireMessage {
     static let closing = "closing"                  // phone -> Mac: app quit, end the session for good
     static let streamConfig = "streamConfig"        // Mac -> receiver: selected video operating point
     static let power = "power"                      // Mac -> receiver: shut down (PROTOCOL.md 6.6)
+    static let audioControl = "audioControl"        // bidirectional: receiver system volume/mute (PROTOCOL.md 6.9)
+    static let screensaver = "screensaver"          // Mac -> receiver: idle screensaver / lock state (PROTOCOL.md 6.10)
+    static let displayControl = "displayControl"    // bidirectional: receiver panel brightness (PROTOCOL.md 6.11)
 }
 
 /// What a `power` message asks the receiver to do (PROTOCOL.md 6.6). The
 /// wire says what, each receiver platform decides how.
 enum PowerAction: String, CaseIterable {
     case shutdown
+}
+
+/// Snapshot of a receiver's host audio output state (PROTOCOL.md 6.9).
+/// `volume` is normalized in `0.0...1.0`.
+struct AudioControlState: Codable, Equatable {
+    let volume: Double
+    let muted: Bool
+
+    init(volume: Double, muted: Bool) {
+        self.volume = Self.clampVolume(volume)
+        self.muted = muted
+    }
+
+    static func clampVolume(_ value: Double) -> Double {
+        guard value.isFinite else { return 0 }
+        return min(max(value, 0), 1)
+    }
+
+    var json: [String: Any] {
+        ["volume": volume, "muted": muted]
+    }
+}
+
+/// Visual state requested by the sender's idle/lock screensaver (PROTOCOL.md 6.10).
+enum ScreensaverMode: String, Codable, Equatable {
+    /// Low-power burn-in-safe floating clock animation while idle.
+    case animate
+    /// Sender is at the OS password unlock screen; keep the desktop hidden.
+    case locked
+}
+
+/// Snapshot of a receiver's host display brightness (PROTOCOL.md 6.11).
+/// `brightness` is normalized in `0.0...1.0`.
+struct DisplayControlState: Codable, Equatable {
+    let brightness: Double
+
+    init(brightness: Double) {
+        self.brightness = Self.clampBrightness(brightness)
+    }
+
+    static func clampBrightness(_ value: Double) -> Double {
+        guard value.isFinite else { return 0.5 }
+        return min(max(value, 0), 1)
+    }
+
+    var json: [String: Any] {
+        ["brightness": brightness]
+    }
 }
 
 /// One receiver-supported operating envelope. Every non-nil limit in an

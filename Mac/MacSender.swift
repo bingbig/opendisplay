@@ -70,6 +70,10 @@ final class MacSender: NSObject, SCStreamOutput {
     @MainActor var onDisplayIdentityBumped: ((UInt32) -> Void)?
     // Fired when confirmed audio side-channel delivery transitions on or off.
     @MainActor var onAudioStreaming: ((Bool) -> Void)?
+    // Fired when the receiver reports an updated host volume/mute state.
+    @MainActor var onAudioControl: ((AudioControlState) -> Void)?
+    // Fired when the receiver reports an updated panel brightness state.
+    @MainActor var onDisplayControl: ((DisplayControlState) -> Void)?
 
     private var stream: SCStream?
     private let audioSender = AudioSender()
@@ -80,7 +84,19 @@ final class MacSender: NSObject, SCStreamOutput {
     private let encoderReference = VideoEncoder.Reference()
     private var encoder: VideoEncoder? { encoderReference.current }
     private var connection: NWConnection?
-    private var virtualDisplay: VirtualDisplay?
+    private var virtualDisplay: VirtualDisplay? {
+        didSet {
+            pipelineLock.lock()
+            virtualDisplayIDStorage = virtualDisplay?.displayID
+            pipelineLock.unlock()
+        }
+    }
+    private var virtualDisplayIDStorage: CGDirectDisplayID?
+    var currentVirtualDisplayID: CGDirectDisplayID? {
+        pipelineLock.lock()
+        defer { pipelineLock.unlock() }
+        return virtualDisplayIDStorage
+    }
     private let queue = DispatchQueue(label: "sender.video")
 
     // The dial target. Written on `queue` only (after init): the controller
@@ -374,6 +390,7 @@ final class MacSender: NSObject, SCStreamOutput {
     private var baseBitrate = 0
     private var streamAudioStorage: Bool
     private var activeStreamCapturesAudioStorage = false
+    private var screensaverModeStorage: ScreensaverMode?
     private var streamAudioEnabled: Bool {
         get { pipelineLock.lock(); defer { pipelineLock.unlock() }; return streamAudioStorage }
         set { pipelineLock.lock(); streamAudioStorage = newValue; pipelineLock.unlock() }
@@ -381,6 +398,10 @@ final class MacSender: NSObject, SCStreamOutput {
     private var activeStreamCapturesAudio: Bool {
         get { pipelineLock.lock(); defer { pipelineLock.unlock() }; return activeStreamCapturesAudioStorage }
         set { pipelineLock.lock(); activeStreamCapturesAudioStorage = newValue; pipelineLock.unlock() }
+    }
+    private var screensaverMode: ScreensaverMode? {
+        get { pipelineLock.lock(); defer { pipelineLock.unlock() }; return screensaverModeStorage }
+        set { pipelineLock.lock(); screensaverModeStorage = newValue; pipelineLock.unlock() }
     }
 
     init(transport: SenderTransport, name: String, mode: CaptureMode,
@@ -2675,6 +2696,9 @@ final class MacSender: NSObject, SCStreamOutput {
                 if let selected = activeStreamConfigurationSnapshot, peerAcceptsActiveCodec {
                     sendStreamConfiguration(selected)
                 }
+                if let activeScreensaver = screensaverMode {
+                    sendScreensaverState(activeScreensaver)
+                }
                 if info.protocolVersion < WireProtocol.minSupportedPeer {
                     Log.info("receiver protocol \(info.protocolVersion) below supported \(WireProtocol.minSupportedPeer) — requesting update")
                     sendUpdateRequired(kind: info.kind)
@@ -2744,6 +2768,17 @@ final class MacSender: NSObject, SCStreamOutput {
             // without the silence grace and without waiting for a wake.
             Log.info("receiver app closed — ending session")
             Task { @MainActor in self.onPeerClosed?() }
+        case WireMessage.audioControl:
+            if let vol = (obj["volume"] as? NSNumber)?.doubleValue,
+               let muted = obj["muted"] as? Bool {
+                let state = AudioControlState(volume: vol, muted: muted)
+                Task { @MainActor in self.onAudioControl?(state) }
+            }
+        case WireMessage.displayControl:
+            if let brightness = (obj["brightness"] as? NSNumber)?.doubleValue {
+                let state = DisplayControlState(brightness: brightness)
+                Task { @MainActor in self.onDisplayControl?(state) }
+            }
         default:
             // Unknown types are a normal consequence of the additive wire
             // protocol: a newer peer can send messages this build predates.
@@ -2859,8 +2894,8 @@ final class MacSender: NSObject, SCStreamOutput {
         scheduleSettleRefinement()
         #endif
 
-        // No receiver, or a pipeline stage is backed up: skip this frame.
-        guard connectionReady else { return }
+        // No receiver, screensaver active, or a pipeline stage is backed up: skip this frame.
+        guard connectionReady, screensaverMode == nil else { return }
         if shouldDropFrame(reason: "pending_encode") { return }  // encoder busy
         if shouldDropFrame(reason: "pending_sends") { return }   // TCP send queue full
 
@@ -3112,6 +3147,66 @@ final class MacSender: NSObject, SCStreamOutput {
             Log.info("asking the receiver to \(action.rawValue)")
             self.sendJSONFrame("{\"type\":\"\(WireMessage.power)\",\"action\":\"\(action.rawValue)\"}")
         }
+    }
+
+    // MARK: - Remote host audio control (PROTOCOL.md 6.9)
+
+    func setRemoteAudio(volume: Double?, muted: Bool?) {
+        guard volume != nil || muted != nil else { return }
+        queue.async { [weak self] in
+            guard let self, !self.stopped else { return }
+            var dict: [String: Any] = ["type": WireMessage.audioControl]
+            if let volume { dict["volume"] = AudioControlState.clampVolume(volume) }
+            if let muted { dict["muted"] = muted }
+            guard let data = try? JSONSerialization.data(withJSONObject: dict),
+                  let json = String(data: data, encoding: .utf8) else { return }
+            self.sendJSONFrame(json)
+        }
+    }
+
+    // MARK: - Remote panel brightness control (PROTOCOL.md 6.11)
+
+    func setRemoteBrightness(_ brightness: Double) {
+        let clamped = DisplayControlState.clampBrightness(brightness)
+        queue.async { [weak self] in
+            guard let self, !self.stopped else { return }
+            let dict: [String: Any] = [
+                "type": WireMessage.displayControl,
+                "brightness": clamped,
+            ]
+            guard let data = try? JSONSerialization.data(withJSONObject: dict),
+                  let json = String(data: data, encoding: .utf8) else { return }
+            self.sendJSONFrame(json)
+        }
+    }
+
+    // MARK: - Idle screensaver / lock state (PROTOCOL.md 6.10)
+
+    func setScreensaverMode(_ mode: ScreensaverMode?) {
+        screensaverMode = mode
+        queue.async { [weak self] in
+            guard let self, !self.stopped else { return }
+            self.sendScreensaverState(mode)
+            if mode == nil {
+                self.needsKeyframe = true
+                if self.stream == nil, !self.captureRecoveryInFlight, self.consoleCanCapture {
+                    self.captureRecoveryWork?.cancel()
+                    self.captureRecoveryWork = nil
+                    self.runCaptureRecoveryRound()
+                }
+            }
+        }
+    }
+
+    private func sendScreensaverState(_ mode: ScreensaverMode?) {
+        var dict: [String: Any] = [
+            "type": WireMessage.screensaver,
+            "active": mode != nil,
+        ]
+        if let mode { dict["mode"] = mode.rawValue }
+        guard let data = try? JSONSerialization.data(withJSONObject: dict),
+              let json = String(data: data, encoding: .utf8) else { return }
+        sendJSONFrame(json)
     }
 
     // MARK: - Version handshake (issue #132)

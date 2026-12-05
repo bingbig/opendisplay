@@ -29,9 +29,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         withExtendedLifetime(delegate) { app.run() }
     }
 
-    let updater = SPUStandardUpdaterController(
-        startingUpdater: true, updaterDelegate: nil, userDriverDelegate: nil)
-
     private var panel: NSWindow?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -68,13 +65,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func showPanel() {
         if panel == nil {
-            let content = ReceiverContentView(controller: ReceiverController.shared,
-                                              updater: updater)
+            let content = ReceiverContentView(controller: ReceiverController.shared)
             let hosting = NSHostingView(rootView: content)
             let w = NSWindow(contentRect: NSRect(origin: .zero, size: ReceiverContentView.size),
                              styleMask: [.titled, .closable, .miniaturizable],
                              backing: .buffered, defer: false)
-            w.title = "OpenDisplay Receiver"
+            w.title = "MacDuo Receiver"
+            w.titlebarAppearsTransparent = true
             w.contentView = hosting
             w.isReleasedWhenClosed = false
             w.setFrameAutosaveName("ReceiverPanel")
@@ -91,39 +88,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         let appItem = NSMenuItem()
         let appMenu = NSMenu()
-        appMenu.addItem(withTitle: "About OpenDisplay Receiver",
+        appMenu.addItem(withTitle: L("关于 MacDuo Receiver", "About MacDuo Receiver"),
                         action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)),
                         keyEquivalent: "")
         appMenu.addItem(.separator())
-        appMenu.addItem(withTitle: "Check for Updates…",
-                        action: #selector(SPUStandardUpdaterController.checkForUpdates(_:)),
-                        keyEquivalent: "").target = updater
-        appMenu.addItem(.separator())
-        appMenu.addItem(withTitle: "Hide OpenDisplay Receiver",
+        appMenu.addItem(withTitle: L("隐藏 MacDuo Receiver", "Hide MacDuo Receiver"),
                         action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
         appMenu.addItem(.separator())
-        appMenu.addItem(withTitle: "Quit OpenDisplay Receiver",
+        appMenu.addItem(withTitle: L("退出 MacDuo Receiver", "Quit MacDuo Receiver"),
                         action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         appItem.submenu = appMenu
         main.addItem(appItem)
 
         let editItem = NSMenuItem()
-        let edit = NSMenu(title: "Edit")
-        edit.addItem(withTitle: "Undo", action: Selector(("undo:")), keyEquivalent: "z")
-        edit.addItem(withTitle: "Redo", action: Selector(("redo:")), keyEquivalent: "Z")
+        let edit = NSMenu(title: L("编辑", "Edit"))
+        edit.addItem(withTitle: L("撤销", "Undo"), action: Selector(("undo:")), keyEquivalent: "z")
+        edit.addItem(withTitle: L("重做", "Redo"), action: Selector(("redo:")), keyEquivalent: "Z")
         edit.addItem(.separator())
-        edit.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
-        edit.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
-        edit.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
-        edit.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        edit.addItem(withTitle: L("剪切", "Cut"), action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        edit.addItem(withTitle: L("拷贝", "Copy"), action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        edit.addItem(withTitle: L("粘贴", "Paste"), action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        edit.addItem(withTitle: L("全选", "Select All"), action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
         editItem.submenu = edit
         main.addItem(editItem)
 
         let windowItem = NSMenuItem()
-        let window = NSMenu(title: "Window")
-        window.addItem(withTitle: "Close", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
-        window.addItem(withTitle: "Minimize", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
-        window.addItem(withTitle: "Zoom", action: #selector(NSWindow.performZoom(_:)), keyEquivalent: "")
+        let window = NSMenu(title: L("窗口", "Window"))
+        window.addItem(withTitle: L("关闭", "Close"), action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        window.addItem(withTitle: L("最小化", "Minimize"), action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
+        window.addItem(withTitle: L("缩放", "Zoom"), action: #selector(NSWindow.performZoom(_:)), keyEquivalent: "")
         windowItem.submenu = window
         main.addItem(windowItem)
         NSApp.windowsMenu = window
@@ -134,58 +127,71 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
 struct ReceiverContentView: View {
     /// Fixed panel size; the window is built to it and is not resizable.
-    static let size = CGSize(width: 440, height: 520)
+    static let size = CGSize(width: 424, height: 590)
 
     @ObservedObject var controller: ReceiverController
-    let updater: SPUStandardUpdaterController?
+    @ObservedObject private var i18n = AppLocalization.shared
 
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 12) {
                 Image(nsImage: NSApp.applicationIconImage)
                     .resizable()
+                    .interpolation(.high)
                     .frame(width: 44, height: 44)
+                    .shadow(color: DuoTheme.accentStart.opacity(0.22), radius: 6, x: 0, y: 2)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("OpenDisplay Receiver")
-                        .font(.title3.bold())
-                    Text("This Mac as an extra display for another Mac")
-                        .font(.caption)
+                    Text("MacDuo Receiver")
+                        .font(.system(size: 17, weight: .bold, design: .rounded))
+                    Text(i18n.t("将这台 Mac 作为另一台 Mac 的扩展副屏",
+                                "Use this Mac as an extra display"))
+                        .font(.system(size: 11))
                         .foregroundColor(.secondary)
+                        .lineLimit(1)
                 }
-                Spacer()
-            }
-            .padding(16)
-
-            Divider()
-
-            Form {
-                ReceiverSections(controller: controller)
-            }
-            .groupedFormStyle()
-
-            Divider()
-
-            HStack(spacing: 8) {
-                Circle()
-                    .fill(controller.connected ? Color.green : Color.secondary.opacity(0.5))
-                    .frame(width: 9, height: 9)
-                Text(controller.connected ? "Receiving from a Mac" : "Waiting for a Mac to connect")
-                    .font(.callout)
-                    .lineLimit(1)
-                Spacer()
-                Button("Logs") { Log.revealInFinder() }
-                    .controlSize(.small)
-                    .help("Reveal the OpenDisplay Receiver log files in Finder")
-                if let updater {
-                    CheckForUpdatesView(updater: updater)
-                }
-                Button("Quit") { NSApp.terminate(nil) }
-                    .controlSize(.small)
+                Spacer(minLength: 6)
+                DuoLanguagePill()
             }
             .padding(.horizontal, 16)
+            .padding(.vertical, 14)
+
+            DuoDivider()
+
+            ScrollView(.vertical, showsIndicators: false) {
+                VStack(alignment: .leading, spacing: 12) {
+                    ReceiverSections(controller: controller)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 12)
+            }
+
+            DuoDivider()
+
+            HStack(spacing: 8) {
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(controller.connected ? Color.green : Color.secondary.opacity(0.45))
+                        .frame(width: 8, height: 8)
+                        .shadow(color: controller.connected ? Color.green.opacity(0.55) : .clear, radius: 4)
+                    Text(controller.connected
+                         ? i18n.t("正在接收画面", "Receiving stream")
+                         : i18n.t("等待主电脑连接", "Waiting for Mac"))
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundColor(.secondary)
+                        .lineLimit(1)
+                }
+                Spacer()
+                Button(i18n.t("日志", "Logs")) { Log.revealInFinder() }
+                    .buttonStyle(DuoButtonStyle(.secondary, compact: true))
+                    .help(i18n.t("在访达中显示日志文件", "Reveal logs in Finder"))
+                Button(i18n.t("退出", "Quit")) { NSApp.terminate(nil) }
+                    .buttonStyle(DuoButtonStyle(.secondary, compact: true))
+            }
+            .padding(.horizontal, 14)
             .padding(.vertical, 10)
         }
         .frame(width: Self.size.width, height: Self.size.height)
+        .background(DuoTheme.windowBackground)
     }
 }
 

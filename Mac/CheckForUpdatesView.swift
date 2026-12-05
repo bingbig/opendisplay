@@ -17,6 +17,7 @@ final class CheckForUpdatesViewModel: ObservableObject {
 
 struct CheckForUpdatesView: View {
     @ObservedObject private var viewModel: CheckForUpdatesViewModel
+    @ObservedObject private var i18n = AppLocalization.shared
     private let updater: SPUUpdater
 
     init(updater: SPUStandardUpdaterController) {
@@ -25,7 +26,7 @@ struct CheckForUpdatesView: View {
     }
 
     var body: some View {
-        Button("Check for Updates…") { updater.checkForUpdates() }
+        Button(i18n.t("检查更新…", "Check for Updates…")) { updater.checkForUpdates() }
             .controlSize(.small)
             .disabled(!viewModel.canCheckForUpdates)
     }

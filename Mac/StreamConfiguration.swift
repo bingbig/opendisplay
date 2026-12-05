@@ -25,17 +25,17 @@ enum StreamQuality: String, CaseIterable {
 
     var label: String {
         switch self {
-        case .best: return "Best"
-        case .balanced: return "Balanced"
-        case .fast: return "Fast"
+        case .best: return L("最佳画质", "Best")
+        case .balanced: return L("均衡模式", "Balanced")
+        case .fast: return L("极速流畅", "Fast")
         }
     }
 
     var explanation: String {
         switch self {
-        case .best: return "Highest safe detail for this sender and display."
-        case .balanced: return "Lower capture resolution for less latency and bandwidth."
-        case .fast: return "Lowest latency and bandwidth, with a softer image. Good for WiFi."
+        case .best: return L("为当前设备与显示器提供最高清晰度（雷电有线自动启用 5K 60帧模式）。", "Highest safe detail for this sender and display.")
+        case .balanced: return L("适度降低采集分辨率，换取更低延迟与带宽占用。", "Lower capture resolution for less latency and bandwidth.")
+        case .fast: return L("最低延迟与带宽占用，画面稍柔和，适合弱 Wi-Fi 环境。", "Lowest latency and bandwidth, with a softer image. Good for WiFi.")
         }
     }
 }

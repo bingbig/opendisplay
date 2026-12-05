@@ -6,46 +6,81 @@ import SwiftUI
 /// name, and how-to copy. Lives inside the shared grouped Form.
 struct ReceiverSections: View {
     @ObservedObject var controller: ReceiverController
+    @ObservedObject private var i18n = AppLocalization.shared
+    @ObservedObject private var tb = ThunderboltBridgeController.shared
     @AppStorage("showAnalytics") private var showAnalytics = false
 
     var body: some View {
-        // The receiver exists only while receiver mode is on; observed in a
-        // subview because nested ObservableObjects don't republish.
+        // 1. Live Status Card
         if let receiver = controller.receiver {
+            DuoSectionTitle(i18n.t("连接状态", "Status"), systemImage: "display")
             ReceiverStatusSection(receiver: receiver, controller: controller)
         }
 
-        Section {
-            ReceiverNameField { controller.setAdvertisedName($0) }
-        } header: {
-            Text("Name")
-        } footer: {
-            Text("How this Mac appears in the other Mac's Devices list.")
+        // 2. Device Name & Preferences
+        DuoSectionTitle(i18n.t("通用设置", "General"), systemImage: "slider.horizontal.3")
+        DuoCard {
+            VStack(alignment: .leading, spacing: 5) {
+                Text(i18n.t("本机显示名称", "Device Name"))
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundColor(.secondary)
+                ReceiverNameField { controller.setAdvertisedName($0) }
+                Text(i18n.t("在主电脑的“可用设备”列表中显示的名称",
+                            "How this Mac appears in the sender's Devices list"))
+                    .font(.system(size: 10.5))
+                    .foregroundColor(.secondary)
+            }
+
+            DuoDivider()
+            DuoToggleRow(i18n.t("登录时自动启动", "Launch at Login"), isOn: $controller.launchAtLogin)
+            DuoDivider()
+            DuoToggleRow(i18n.t("连接时自动全屏", "Auto Enter Full Screen"), isOn: $controller.autoFullscreen)
+            DuoDivider()
+            DuoToggleRow(
+                i18n.t("播放主电脑声音", "Play Audio from Mac"),
+                subtitle: i18n.t("通过本机扬声器输出主电脑系统音频", "Output the sending Mac's audio here"),
+                isOn: $controller.playAudio
+            )
+            DuoDivider()
+            DuoToggleRow(
+                i18n.t("性能监控浮层", "Performance Overlay"),
+                subtitle: i18n.t("在画面底部显示帧率、码率与端到端延迟", "Show FPS, bitrate & latency HUD"),
+                isOn: $showAnalytics
+            )
         }
 
-        Section {
-            Toggle("Launch at login", isOn: $controller.launchAtLogin)
-            Toggle("Automatically enter full screen", isOn: $controller.autoFullscreen)
-            Toggle("Play audio from connected Mac", isOn: $controller.playAudio)
-        } footer: {
-            Text("Starts waiting for connections at login, enters full screen when a stream begins, and plays the sending Mac's system audio.")
+        // 3. Fast Thunderbolt Card
+        if tb.status != .unavailable {
+            DuoSectionTitle(i18n.t("雷电加速", "Thunderbolt"), systemImage: "bolt.horizontal")
+            DuoCard {
+                ThunderboltBridgeRow()
+            }
         }
 
-        Section {
-            Toggle("Performance overlay", isOn: $showAnalytics)
-        } footer: {
-            Text("FPS, bitrate, frame timing, and latency graphs at the bottom of the video window while streaming — the same HUD the iPhone app has.")
+        // 4. Quick Connection Guide
+        DuoSectionTitle(i18n.t("使用说明", "How to Connect"), systemImage: "info.circle")
+        DuoCard(padding: 12) {
+            guideStep("1", i18n.t("在主电脑上打开 MacDuo，两台 Mac 处于同一 Wi-Fi 或直连雷电线。",
+                                  "Open MacDuo on your primary Mac over the same Wi-Fi or a Thunderbolt cable."))
+            guideStep("2", i18n.t("在主电脑设备列表中点击本机右侧的“连接”按钮。",
+                                  "Click Connect next to this Mac in the Devices list."))
+            guideStep("3", i18n.t("画面将自动在本机全屏展开，插雷电线自动享 5K 60帧模式。",
+                                  "The display opens here automatically — Thunderbolt enables 5K 60fps mode."))
         }
+    }
 
-        Section("How to connect") {
-            Label("Install and open OpenDisplay on the Mac whose screen you want to extend.",
-                  systemImage: "macbook.and.macbook")
-            Label("With both Macs on the same network, this Mac appears in its Devices list — click Connect there.",
-                  systemImage: "wifi")
-            Label("The stream opens in a window here — use the green traffic light for full screen.",
-                  systemImage: "arrow.up.left.and.arrow.down.right")
+    private func guideStep(_ num: String, _ text: String) -> some View {
+        HStack(alignment: .top, spacing: 9) {
+            Text(num)
+                .font(.system(size: 10, weight: .bold))
+                .foregroundColor(.white)
+                .frame(width: 17, height: 17)
+                .background(Circle().fill(DuoTheme.brandGradient))
+            Text(text)
+                .font(.system(size: 11.5))
+                .foregroundColor(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
         }
-        .font(.subheadline)
     }
 }
 
@@ -53,57 +88,65 @@ struct ReceiverSections: View {
 /// compatibility signal from the connected Mac.
 private struct ReceiverStatusSection: View {
     @ObservedObject var receiver: StreamReceiver
+    @ObservedObject private var i18n = AppLocalization.shared
     let controller: ReceiverController
 
     var body: some View {
-        Section("This Mac as a display") {
-            HStack(alignment: .firstTextBaseline) {
+        DuoCard {
+            HStack(alignment: .center, spacing: 10) {
                 Circle()
                     .fill(receiver.connected ? Color.green : Color.orange)
                     .frame(width: 9, height: 9)
+                    .shadow(color: (receiver.connected ? Color.green : Color.orange).opacity(0.55), radius: 4)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(receiver.connected ? "Connected" : "Waiting for a computer…")
-                    // The port matters on a Mac (firewall prompts), so the
-                    // idle caption names it instead of repeating the status.
+                    Text(receiver.connected
+                         ? i18n.t("已连接主电脑", "Connected")
+                         : i18n.t("等待主电脑连接…", "Waiting for a Mac…"))
+                        .font(.system(size: 13.5, weight: .semibold))
                     Text(receiver.connected || receiver.status != "Ready to connect"
-                         ? receiver.status : "Listening on port 9000")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                         ? i18n.localizedStatus(receiver.status)
+                         : i18n.t("正在监听 9000 端口", "Listening on port 9000"))
+                        .font(.system(size: 11))
+                        .foregroundColor(.secondary)
                 }
                 Spacer()
                 if controller.streaming {
-                    Button("Show Window") { controller.showWindow() }
-                        .controlSize(.small)
-                        .help("Bring the video window back if you closed it — the stream keeps running either way.")
+                    Button(i18n.t("显示画面", "Show Window")) { controller.showWindow() }
+                        .buttonStyle(DuoButtonStyle(.primary, compact: true))
+                        .help(i18n.t("重新呼出画面窗口（传输不中断）", "Bring the video window back"))
                 }
             }
-            if receiver.videoSize != .zero {
-                // Not LabeledContent: that is macOS 13, the app runs on 12.
-                HStack {
-                    Text("Stream")
+
+            if receiver.videoSize != .zero || receiver.receivingAudio {
+                DuoDivider()
+                HStack(spacing: 8) {
+                    if receiver.videoSize != .zero {
+                        DuoBadge(
+                            "\(Int(receiver.videoSize.width))×\(Int(receiver.videoSize.height)) · \(receiver.fps) fps",
+                            icon: "display",
+                            color: DuoTheme.accentStart
+                        )
+                    }
+                    if receiver.receivingAudio {
+                        DuoBadge(
+                            i18n.t("48kHz 音频", "48kHz Audio"),
+                            icon: "speaker.wave.2.fill",
+                            color: DuoTheme.accentEnd
+                        )
+                    }
                     Spacer()
-                    Text("\(Int(receiver.videoSize.width))×\(Int(receiver.videoSize.height)) @ \(receiver.fps) fps")
-                        .foregroundColor(.secondary)
                 }
             }
-            if receiver.receivingAudio {
-                HStack {
-                    Text("Audio")
-                    Spacer()
-                    Text("Playing (48 kHz Stereo)")
-                        .foregroundColor(.secondary)
-                }
-            }
+
             if let message = peerMessage {
-                Label(message, systemImage: "exclamationmark.triangle")
-                    .font(.caption)
-                    .foregroundStyle(.orange)
+                DuoDivider()
+                Label(message, systemImage: "exclamationmark.triangle.fill")
+                    .font(.system(size: 11))
+                    .foregroundColor(.orange)
             }
         }
     }
 
-    /// Compatibility copy from the sender (issue #132) — surfaced inline;
-    /// the Mac app has Sparkle, so there is no blocking gate like on iOS.
     private var peerMessage: String? {
         switch receiver.peerSignal {
         case let .updateReceiver(message, _): return message
@@ -113,16 +156,26 @@ private struct ReceiverStatusSection: View {
     }
 }
 
-/// The advertised-name editor — kept out of any high-frequency observed
-/// object so streaming updates can't rebuild it mid-edit (same reasoning as
-/// the iOS DeviceNameField).
+/// Styled device-name field kept isolated from high-frequency receiver updates.
 private struct ReceiverNameField: View {
     @AppStorage("receiverName") private var name = Host.current().localizedName ?? "Mac"
+    @ObservedObject private var i18n = AppLocalization.shared
     let onChange: (String) -> Void
 
     var body: some View {
-        TextField("Name", text: $name)
-            // The single-value onChange: the two-value form is macOS 14.
+        TextField(i18n.t("输入设备名称", "Device Name"), text: $name)
+            .textFieldStyle(.plain)
+            .font(.system(size: 12.5, weight: .medium))
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(DuoTheme.subtleFill)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .strokeBorder(Color.primary.opacity(0.09), lineWidth: 0.75)
+            )
             .onChange(of: name, perform: onChange)
     }
 }

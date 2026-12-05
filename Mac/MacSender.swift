@@ -751,8 +751,8 @@ final class MacSender: NSObject, SCStreamOutput {
         // USB sessions can start before lockdown resolves the device name —
         // fall back to the kind from the hello rather than the generic label.
         let displayName = endpointName.hasPrefix("iPhone / iPad")
-            ? "OpenDisplay — \(info.kind)"
-            : "OpenDisplay — \(endpointName)"
+            ? "MacDuo — \(info.kind)"
+            : "MacDuo — \(endpointName)"
         // Keep one stable identity across rotations. Reconfiguration below
         // applies a new mode to the existing virtual monitor, so macOS keeps
         // its windows and arrangement attached to this physical device.
@@ -1527,6 +1527,7 @@ final class MacSender: NSObject, SCStreamOutput {
         // UDP callbacks run there); tearing it down from the main actor races
         // them.
         queue.async { [weak self] in
+            self?.cancelFastWiredRace()
             self?.closeCursorChannel()
             self?.stopUpgradeProbing()
             self?.captureRecoveryWork?.cancel()
@@ -1823,6 +1824,18 @@ final class MacSender: NSObject, SCStreamOutput {
         didSet { dialTask?.cancel() }
     }
     private var dialTask: Task<Void, Never>?
+    private var fastWiredRaceConnection: NWConnection?
+    private var upgradeProbeTickCount = 0
+
+    private static func lastWiredHostKey(for endpointName: String) -> String {
+        "lastWiredHost." + endpointName
+    }
+
+    private func cancelFastWiredRace() {
+        fastWiredRaceConnection?.stateUpdateHandler = nil
+        fastWiredRaceConnection?.cancel()
+        fastWiredRaceConnection = nil
+    }
     // Encoded output is asynchronous. Tag it with the connection that was
     // active at submission so an old WiFi frame cannot become the first video
     // payload after a live migration to cable. Only touched on `queue`.
@@ -1841,6 +1854,7 @@ final class MacSender: NSObject, SCStreamOutput {
 
     /// Bookkeeping shared by both transports once a connection is live.
     private func becomeReady(_ conn: NWConnection) {
+        cancelFastWiredRace()
         Log.info("connection ready to \(endpointName)")
         connectionGeneration &+= 1
         let readyGeneration = connectionGeneration
@@ -1902,6 +1916,12 @@ final class MacSender: NSObject, SCStreamOutput {
             currentPathIsWired = wired
             let names = path.availableInterfaces.map(\.name).joined(separator: ",")
             Log.info("connection path to \(endpointName): \(names) wired=\(wired) direct=\(currentPathDirectLink)")
+            if wired, case .hostPort(let remoteHost, _)? = path.remoteEndpoint {
+                let hostStr = "\(remoteHost)"
+                if !hostStr.isEmpty {
+                    UserDefaults.standard.set(hostStr, forKey: Self.lastWiredHostKey(for: endpointName))
+                }
+            }
             // A Bonjour dial that lands on loopback went to a proxy on this
             // Mac, not to the device (only a receiver on this same Mac, a
             // dev setup, also looks like this).
@@ -1940,9 +1960,18 @@ final class MacSender: NSObject, SCStreamOutput {
         lastLoggedCandidates = []
         lastLoggedProbeOutcomes = []
         upgradeTimer?.cancel()
+        upgradeProbeTickCount = 0
         let timer = DispatchSource.makeTimerSource(queue: queue)
-        timer.schedule(deadline: .now() + 2.0, repeating: 10.0)
-        timer.setEventHandler { [weak self] in self?.probeForCablePath() }
+        // Aggressive initial probe (0.3s, then every 2s for 30s) so Thunderbolt
+        // upgrades nearly instantaneously; relaxes to every 10s thereafter.
+        timer.schedule(deadline: .now() + 0.3, repeating: 2.0)
+        timer.setEventHandler { [weak self] in
+            guard let self else { return }
+            self.upgradeProbeTickCount += 1
+            if self.upgradeProbeTickCount <= 15 || self.upgradeProbeTickCount % 5 == 0 {
+                self.probeForCablePath()
+            }
+        }
         timer.resume()
         upgradeTimer = timer
         wiredPathMonitor?.cancel()
@@ -2147,6 +2176,7 @@ final class MacSender: NSObject, SCStreamOutput {
     }
 
     private func connectTCP(_ endpoint: NWEndpoint) {
+        cancelFastWiredRace()
         let options = NWProtocolTCP.Options()
         options.noDelay = true   // latency matters more than throughput here
         // No interface steering: macOS already ranks a Thunderbolt Bridge or
@@ -2210,6 +2240,65 @@ final class MacSender: NSObject, SCStreamOutput {
             }
         }
         conn.start(queue: queue)
+
+        // Race the last known wired/Thunderbolt host in parallel with Bonjour so
+        // launches and wakes land straight on Thunderbolt (<5 ms) instead of
+        // connecting over Wi-Fi first. If the cable is unplugged or the peer
+        // changed machines/IPs, the Bonjour dial proceeds with zero delay.
+        if case .service = endpoint,
+           let cachedHost = UserDefaults.standard.string(forKey: Self.lastWiredHostKey(for: endpointName)),
+           !cachedHost.isEmpty {
+            let fastTCP = NWProtocolTCP.Options()
+            fastTCP.noDelay = true
+            let fastParams = NWParameters(tls: nil, tcp: fastTCP)
+            fastParams.prohibitedInterfaceTypes = [.wifi, .cellular]
+            fastParams.preferNoProxies = true
+            let fastConn = NWConnection(host: NWEndpoint.Host(cachedHost), port: 9000, using: fastParams)
+            fastWiredRaceConnection = fastConn
+            fastConn.stateUpdateHandler = { [weak self] state in
+                guard let self, self.fastWiredRaceConnection === fastConn else { return }
+                switch state {
+                case .ready:
+                    guard !self.stopped, !self.connectionReady, self.dialGeneration == generation,
+                          let path = fastConn.currentPath, !path.usesInterfaceType(.wifi) else {
+                        self.cancelFastWiredRace()
+                        return
+                    }
+                    Log.info("fast wired race won (\(cachedHost)) — skipping WiFi")
+                    self.fastWiredRaceConnection = nil
+                    self.connection?.stateUpdateHandler = nil
+                    self.connection?.viabilityUpdateHandler = nil
+                    self.connection?.cancel()
+                    self.connection = fastConn
+                    fastConn.stateUpdateHandler = { [weak self] liveState in
+                        guard let self, self.connection === fastConn else { return }
+                        switch liveState {
+                        case .failed(let error):
+                            Log.info("connection failed: \(error)")
+                            self.connectionReady = false
+                            self.linkDied("failed: \(error)")
+                        case .waiting(let error):
+                            Log.info("connection waiting: \(error) — will retry")
+                            self.connectionReady = false
+                            self.linkDied("waiting: \(error)")
+                        case .cancelled:
+                            self.connectionReady = false
+                        default: break
+                        }
+                    }
+                    self.becomeReady(fastConn)
+                case .failed, .waiting, .cancelled:
+                    self.cancelFastWiredRace()
+                default:
+                    break
+                }
+            }
+            fastConn.start(queue: queue)
+            queue.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+                guard let self, self.fastWiredRaceConnection === fastConn else { return }
+                self.cancelFastWiredRace()
+            }
+        }
     }
 
     /// Dial over the cable: macOS's built-in usbmuxd for iPhones and iPads,
@@ -2328,6 +2417,7 @@ final class MacSender: NSObject, SCStreamOutput {
         currentPathDirectLink = false
         dialGeneration += 1   // a USB dial still in flight must not adopt
         let generation = dialGeneration
+        cancelFastWiredRace()
         connection?.cancel()
         connection = nil
         closeCursorChannel()   // rebuilt from the next hello
@@ -3417,8 +3507,8 @@ final class MacSender: NSObject, SCStreamOutput {
             "target": isMac ? "mac" : "ios",
             "store": isMac ? "https://opendisplay.app" : AppStore.updateURL.absoluteString,
             "message": isMac
-                ? "The OpenDisplay Receiver app on that Mac is too old for this Mac. Use Check for Updates… there to reconnect."
-                : "This \(kind) app is too old for this Mac. Update OpenDisplay from the App Store to reconnect.",
+                ? "The MacDuo Receiver app on that Mac is too old for this Mac. Use Check for Updates… there to reconnect."
+                : "This \(kind) app is too old for this Mac. Update MacDuo to reconnect.",
         ]
         if let data = try? JSONSerialization.data(withJSONObject: dict),
            let json = String(data: data, encoding: .utf8) {

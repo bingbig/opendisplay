@@ -10,9 +10,9 @@ enum AppPresentation: String, CaseIterable {
 
     var label: String {
         switch self {
-        case .menuBar: return "Menu bar"
-        case .dock: return "Dock"
-        case .background: return "Background only"
+        case .menuBar: return L("菜单栏", "Menu bar")
+        case .dock: return L("程序坞 (Dock)", "Dock")
+        case .background: return L("仅后台运行", "Background only")
         }
     }
 }
@@ -27,7 +27,7 @@ struct OpenSidecarMacApp: App {
             get: { controller.presentation == .menuBar },
             set: { _ in }
         )) {
-            ContentView(controller: controller, updater: appDelegate.updater)
+            ContentView(controller: controller)
         } label: {
             Image(systemName: controller.running
                   ? "rectangle.on.rectangle.fill" : "rectangle.on.rectangle")
@@ -37,18 +37,7 @@ struct OpenSidecarMacApp: App {
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
-    // Sparkle's standard updater. `startingUpdater: true` boots the updater
-    // immediately so scheduled background checks (SUEnableAutomaticChecks)
-    // run; the menu item drives manual "Check for Updates…". Held for the
-    // app's lifetime here so every window (menu bar + control window) shares
-    // one updater instance.
-    let updater = SPUStandardUpdaterController(
-        startingUpdater: true, updaterDelegate: nil, userDriverDelegate: nil)
-
     func applicationDidFinishLaunching(_ notification: Notification) {
-        // Hand the updater to the control window, which is built outside the
-        // SwiftUI App scene (NSHostingView), so it can offer the same button.
-        MainWindow.updater = updater
         let presentation = SenderController.shared.presentation
         NSApp.setActivationPolicy(presentation == .dock ? .regular : .accessory)
         if presentation != .menuBar {
@@ -69,20 +58,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 @MainActor
 enum MainWindow {
     private static var window: NSWindow?
-    // Set once at launch by AppDelegate so the control window can share the
-    // app's single Sparkle updater.
-    static var updater: SPUStandardUpdaterController?
 
     static func show() {
         if window == nil {
             let w = NSWindow(
-                contentRect: NSRect(x: 0, y: 0, width: 440, height: 540),
+                contentRect: NSRect(x: 0, y: 0, width: 424, height: 610),
                 styleMask: [.titled, .closable, .miniaturizable],
                 backing: .buffered, defer: false)
-            w.title = "OpenDisplay"
+            w.title = "MacDuo"
+            w.titlebarAppearsTransparent = true
             w.contentView = NSHostingView(
-                rootView: ContentView(controller: SenderController.shared,
-                                      updater: updater))
+                rootView: ContentView(controller: SenderController.shared))
             w.isReleasedWhenClosed = false
             w.center()
             window = w
@@ -1182,237 +1168,343 @@ final class PermissionMonitor: ObservableObject {
 
 struct ContentView: View {
     @ObservedObject var controller: SenderController
+    @ObservedObject private var i18n = AppLocalization.shared
+    @ObservedObject private var tb = ThunderboltBridgeController.shared
     @StateObject private var permissions = PermissionMonitor()
-    // Optional so the view still compiles/previews without an updater (e.g.
-    // if Sparkle ever fails to start); the button just disables itself then.
-    let updater: SPUStandardUpdaterController?
+    @State private var showPermissionsDetail = false
+
+    private var allPermissionsReady: Bool {
+        permissions.screenRecording && permissions.accessibility && !controller.localNetworkDenied
+    }
 
     var body: some View {
         VStack(spacing: 0) {
-            // Header
+            // Hero Header
             HStack(spacing: 12) {
                 Image(nsImage: NSApp.applicationIconImage)
                     .resizable()
+                    .interpolation(.high)
                     .frame(width: 44, height: 44)
+                    .shadow(color: DuoTheme.accentStart.opacity(0.22), radius: 6, x: 0, y: 2)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("OpenDisplay")
-                        .font(.title3.bold())
-                    Text("Your iPads, iPhones and Macs as extra displays")
-                        .font(.caption)
+                    Text("MacDuo")
+                        .font(.system(size: 17, weight: .bold, design: .rounded))
+                    Text(i18n.t("将闲置 Mac、iPad、iPhone 变成扩展副屏",
+                                "Turn spare Macs, iPads & iPhones into displays"))
+                        .font(.system(size: 11))
                         .foregroundStyle(.secondary)
+                        .lineLimit(1)
                 }
-                Spacer()
+                Spacer(minLength: 6)
+                DuoLanguagePill()
                 if controller.running {
-                    Button("Disconnect All") { controller.disconnectAll() }
-                        .controlSize(.large)
+                    Button(i18n.t("全部断开", "Stop All")) { controller.disconnectAll() }
+                        .buttonStyle(DuoButtonStyle(.destructive, compact: true))
                 }
             }
-            .padding(16)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 14)
 
-            Divider()
+            DuoDivider()
 
-            // Settings
-            Form {
-                Section("Devices") {
-                    if controller.deviceEntries.isEmpty {
-                        Text("No devices found — plug one in via USB, or open the OpenDisplay app on a device on this WiFi network.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    ForEach(controller.deviceEntries) { entry in
-                        if let session = controller.session(for: entry) {
-                            // Title from the entry, not the session: the
-                            // session name was snapshotted at connect time,
-                            // often before lockdown resolved the real name.
-                            SessionRow(title: entry.name, session: session,
-                                       controller: controller)
+            // Modern Card Scroll Canvas
+            ScrollView(.vertical, showsIndicators: false) {
+                VStack(alignment: .leading, spacing: 12) {
+                    // 1. Devices
+                    DuoSectionTitle(i18n.t("可用设备", "Devices"), systemImage: "display.2")
+                    DuoCard(padding: 12) {
+                        if controller.deviceEntries.isEmpty {
+                            HStack(spacing: 10) {
+                                Image(systemName: "dot.radiowaves.left.and.right")
+                                    .font(.system(size: 18))
+                                    .foregroundStyle(DuoTheme.horizontalBrandGradient)
+                                Text(i18n.t("暂未发现设备 — 请用数据线连接，或在同一 Wi-Fi 下打开副屏端 MacDuo。",
+                                            "No devices found — plug in via cable, or open MacDuo on a device on the same Wi-Fi."))
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            .padding(.vertical, 4)
                         } else {
-                            HStack(alignment: .firstTextBaseline) {
-                                Circle()
-                                    .fill(.secondary.opacity(0.5))
-                                    .frame(width: 9, height: 9)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(entry.name)
-                                    Text(entry.transportLabel)
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                }
-                                Spacer()
-                                if let target = entry.preferredTarget {
-                                    Button("Connect") {
-                                        controller.connect(to: target, userInitiated: true)
+                            ForEach(Array(controller.deviceEntries.enumerated()), id: \.element.id) { idx, entry in
+                                if idx > 0 { DuoDivider() }
+                                if let session = controller.session(for: entry) {
+                                    SessionRow(title: entry.name, session: session, controller: controller)
+                                } else {
+                                    HStack(spacing: 10) {
+                                        Circle()
+                                            .fill(Color.secondary.opacity(0.35))
+                                            .frame(width: 8, height: 8)
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(entry.name)
+                                                .font(.system(size: 13, weight: .semibold))
+                                            Text(i18n.localizedTransport(entry.transportLabel))
+                                                .font(.system(size: 11))
+                                                .foregroundStyle(.secondary)
+                                        }
+                                        Spacer()
+                                        if let target = entry.preferredTarget {
+                                            Button(i18n.t("连接", "Connect")) {
+                                                controller.connect(to: target, userInitiated: true)
+                                            }
+                                            .buttonStyle(DuoButtonStyle(.primary, compact: true))
+                                        }
                                     }
-                                    .controlSize(.small)
+                                }
+                            }
+                        }
+                    }
+
+                    // 2. Display & Quality
+                    DuoSectionTitle(i18n.t("显示与画质", "Display & Quality"), systemImage: "sparkles")
+                    DuoCard {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(i18n.t("显示模式", "Display Mode"))
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundStyle(.secondary)
+                            DuoSegmentedPicker(
+                                selection: $controller.mode,
+                                options: [
+                                    .init(.extend, title: i18n.t("扩展屏幕", "Extend"), icon: "rectangle.split.2x1"),
+                                    .init(.mirror, title: i18n.t("镜像同步", "Mirror"), icon: "rectangle.on.rectangle"),
+                                ]
+                            )
+                            .onChange(of: controller.mode) { controller.restartAll() }
+                        }
+
+                        DuoDivider()
+
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(i18n.t("画质档位", "Quality"))
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundStyle(.secondary)
+                            DuoSegmentedPicker(
+                                selection: $controller.quality,
+                                options: StreamQuality.allCases.map { q in
+                                    .init(q, title: q.label)
+                                }
+                            )
+                            .onChange(of: controller.quality) { controller.restartAll() }
+                            Text(controller.quality.explanation)
+                                .font(.system(size: 11))
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+
+                        DuoDivider()
+
+                        HStack {
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(i18n.t("显示器排布", "Display Arrangement"))
+                                    .font(.system(size: 12.5, weight: .medium))
+                                Text(i18n.t("在系统设置中调整主副屏位置", "Position screens in System Settings"))
+                                    .font(.system(size: 10.5))
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Button {
+                                if let url = URL(string: "x-apple.systempreferences:com.apple.Displays-Settings.extension") {
+                                    NSWorkspace.shared.open(url)
+                                }
+                            } label: {
+                                Label(i18n.t("排列显示器", "Arrange"), systemImage: "macwindow.on.rectangle")
+                            }
+                            .buttonStyle(DuoButtonStyle(.secondary, compact: true))
+                        }
+                    }
+
+                    // 3. Audio & Thunderbolt
+                    DuoSectionTitle(i18n.t("音频与雷电加速", "Audio & Thunderbolt"), systemImage: "bolt.horizontal")
+                    DuoCard {
+                        DuoToggleRow(
+                            i18n.t("传输系统音频", "Stream System Audio"),
+                            subtitle: i18n.t("通过副屏 Mac 扬声器播放主电脑声音",
+                                             "Play system sound through MacDuo Receiver"),
+                            isOn: $controller.streamAudio
+                        )
+                        if controller.streamAudio {
+                            DuoToggleRow(
+                                i18n.t("传输时静音本机", "Mute This Mac While Streaming"),
+                                isOn: $controller.muteLocalAudio
+                            )
+                            .padding(.leading, 8)
+                        }
+                        if tb.status != .unavailable {
+                            DuoDivider()
+                            ThunderboltBridgeRow()
+                        }
+                    }
+
+                    // 4. Preferences & Screensaver
+                    DuoSectionTitle(i18n.t("偏好设置", "Preferences"), systemImage: "slider.horizontal.3")
+                    DuoCard {
+                        ScreensaverSettingsView(screensaver: controller.screensaver)
+                        DuoDivider()
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(i18n.t("应用图标位置", "App Visibility"))
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundStyle(.secondary)
+                            DuoSegmentedPicker(
+                                selection: $controller.presentation,
+                                options: AppPresentation.allCases.map { p in
+                                    .init(p, title: p.label)
+                                }
+                            )
+                            if controller.presentation == .background {
+                                Text(i18n.t("隐藏菜单栏与程序坞图标，副屏保持运行。从聚焦搜索重新打开 MacDuo 可呼出窗口。",
+                                            "Hidden from menu bar and Dock while streaming. Open MacDuo from Spotlight to show this window."))
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+                    }
+
+                    // 5. Permissions (compact when all granted)
+                    DuoSectionTitle(i18n.t("系统权限", "Permissions"), systemImage: "lock.shield")
+                    DuoCard(padding: 12) {
+                        if allPermissionsReady && !showPermissionsDetail {
+                            HStack(spacing: 8) {
+                                Image(systemName: "checkmark.seal.fill")
+                                    .foregroundStyle(.green)
+                                Text(i18n.t("录屏、辅助功能与本地网络权限已就绪",
+                                            "Screen Recording, Accessibility & Local Network ready"))
+                                    .font(.system(size: 11.5, weight: .medium))
+                                    .foregroundStyle(.secondary)
+                                Spacer()
+                                Button(i18n.t("详情", "Details")) {
+                                    withAnimation(.easeInOut(duration: 0.18)) {
+                                        showPermissionsDetail = true
+                                    }
+                                }
+                                .buttonStyle(DuoButtonStyle(.ghost, compact: true))
+                            }
+                        } else {
+                            permissionRow(
+                                i18n.t("录屏与系统录音", "Screen Recording"),
+                                granted: permissions.screenRecording,
+                                help: i18n.t("用于采集扩展屏幕画面。", "Required to capture the display."),
+                                anchor: "Privacy_ScreenCapture",
+                                request: { permissions.requestScreenRecording() }
+                            )
+                            DuoDivider()
+                            permissionRow(
+                                i18n.t("辅助功能", "Accessibility"),
+                                granted: permissions.accessibility,
+                                help: i18n.t("用于响应来自副屏设备的触控与滚动操作。", "Required for touch input from the device."),
+                                anchor: "Privacy_Accessibility",
+                                request: { permissions.requestAccessibility() }
+                            )
+                            DuoDivider()
+                            permissionRow(
+                                i18n.t("本地网络", "Local Network"),
+                                granted: !controller.discovered.isEmpty,
+                                uncertain: controller.discovered.isEmpty && !controller.localNetworkDenied,
+                                help: controller.localNetworkDenied
+                                    ? i18n.t("本机未允许 MacDuo 访问本地网络，Wi-Fi 模式将无法发现设备。",
+                                             "Local Network is off for MacDuo — Wi-Fi discovery is blocked.")
+                                    : i18n.t("Wi-Fi 自动发现需要此权限；请确保两端均已开启。",
+                                             "Needed for Wi-Fi discovery on both devices."),
+                                anchor: "Privacy_LocalNetwork"
+                            )
+                            if allPermissionsReady {
+                                HStack {
+                                    Spacer()
+                                    Button(i18n.t("收起", "Hide")) {
+                                        withAnimation(.easeInOut(duration: 0.18)) {
+                                            showPermissionsDetail = false
+                                        }
+                                    }
+                                    .buttonStyle(DuoButtonStyle(.ghost, compact: true))
                                 }
                             }
                         }
                     }
                 }
-
-                Picker("Mode", selection: $controller.mode) {
-                    Text("Extend").tag(CaptureMode.extend)
-                    Text("Mirror").tag(CaptureMode.mirror)
-                }
-                .pickerStyle(.segmented)
-                .onChange(of: controller.mode) { controller.restartAll() }
-
-                VStack(alignment: .leading, spacing: 4) {
-                    Picker("Quality", selection: $controller.quality) {
-                        ForEach(StreamQuality.allCases, id: \.self) { q in
-                            Text(q.label).tag(q)
-                        }
-                    }
-                    .onChange(of: controller.quality) { controller.restartAll() }
-                    Text(controller.quality.explanation)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-
-                VStack(alignment: .leading, spacing: 6) {
-                    Toggle("Stream system audio", isOn: $controller.streamAudio)
-                    if controller.streamAudio {
-                        Toggle("Mute this Mac while streaming audio", isOn: $controller.muteLocalAudio)
-                            .font(.callout)
-                    }
-                    Text("Plays system audio through receivers that support audio (such as OpenDisplay Receiver on another Mac).")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-
-                ScreensaverSettingsView(screensaver: controller.screensaver)
-
-                VStack(alignment: .leading, spacing: 4) {
-                    Picker("Show app in", selection: $controller.presentation) {
-                        ForEach(AppPresentation.allCases, id: \.self) { p in
-                            Text(p.label).tag(p)
-                        }
-                    }
-                    if controller.presentation == .background {
-                        Text("No menu bar or Dock icon — streaming keeps running. Open the OpenDisplay app again (Spotlight/Finder) to show this window.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-
-                LabeledContent("Display layout") {
-                    Button("Arrange Displays…") {
-                        if let url = URL(string: "x-apple.systempreferences:com.apple.Displays-Settings.extension") {
-                            NSWorkspace.shared.open(url)
-                        }
-                    }
-                    .controlSize(.small)
-                }
-                .help("Opens System Settings → Displays, where you can position the extended displays relative to your Mac screen (Arrange…). Each device shows up as its own display, named after the device.")
-
-                Section("Permissions") {
-                    permissionRow(
-                        "Screen Recording",
-                        granted: permissions.screenRecording,
-                        help: "Required to capture the display.",
-                        anchor: "Privacy_ScreenCapture",
-                        request: { permissions.requestScreenRecording() }
-                    )
-                    permissionRow(
-                        "Accessibility",
-                        granted: permissions.accessibility,
-                        help: "Required for touch input from the device.",
-                        anchor: "Privacy_Accessibility",
-                        request: { permissions.requestAccessibility() }
-                    )
-                    // macOS offers no API to query Local Network access, so
-                    // infer from discovery: a blocked browse is a definite no,
-                    // an empty one may just mean no receiver is open.
-                    permissionRow(
-                        "Local Network",
-                        granted: !controller.discovered.isEmpty,
-                        uncertain: controller.discovered.isEmpty && !controller.localNetworkDenied,
-                        help: controller.localNetworkDenied
-                            ? "Off for OpenDisplay on this Mac, so WiFi mode finds no devices. Allow OpenDisplay under Privacy & Security → Local Network."
-                            : "Required for WiFi mode. If no device appears in the Devices list, allow OpenDisplay under Privacy & Security → Local Network on this Mac AND on the device — and keep the OpenDisplay app open there.",
-                        anchor: "Privacy_LocalNetwork"
-                    )
-                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 12)
             }
-            .formStyle(.grouped)
-            // Scrollable + fixed panel height: MenuBarExtra windows mis-measure
-            // grouped Forms (clipping on small displays), so size explicitly
-            // and let the form scroll when it doesn't fit.
 
-            Divider()
+            DuoDivider()
 
-            // Status bar
+            // Clean Footer Status Bar (no software update clutter)
             HStack(spacing: 8) {
-                Circle()
-                    .fill(controller.running ? .green : .secondary.opacity(0.5))
-                    .frame(width: 9, height: 9)
-                Text(controller.running
-                     ? "\(controller.sessions.count) device\(controller.sessions.count == 1 ? "" : "s") connected"
-                     : "Idle")
-                    .font(.callout)
-                    .lineLimit(1)
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(controller.running ? Color.green : Color.secondary.opacity(0.45))
+                        .frame(width: 8, height: 8)
+                        .shadow(color: controller.running ? Color.green.opacity(0.55) : .clear, radius: 4)
+                    Text(controller.running
+                         ? i18n.t("已连接 \(controller.sessions.count) 台设备",
+                                  "\(controller.sessions.count) connected")
+                         : i18n.t("空闲待机", "Idle"))
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
                 Spacer()
                 Button {
                     controller.screensaver.startScreensaverNow()
                 } label: {
                     Image(systemName: "moon.stars.fill")
                 }
-                .controlSize(.small)
-                .help("Start screensaver now (keeps background tasks running)")
-                // Support affordance: bug reports are much easier to act on
-                // with the log attached, and users shouldn't have to be told a
-                // filesystem path to find it.
-                Button("Logs") { Log.revealInFinder() }
-                    .controlSize(.small)
-                    .help("Reveal the OpenDisplay log files in Finder")
-                if let updater {
-                    CheckForUpdatesView(updater: updater)
-                }
-                Button("Quit") { NSApp.terminate(nil) }
-                    .controlSize(.small)
+                .buttonStyle(DuoIconButtonStyle(size: 26))
+                .help(i18n.t("立即启动低功耗屏保", "Start low-power screensaver"))
+
+                Button(i18n.t("日志", "Logs")) { Log.revealInFinder() }
+                    .buttonStyle(DuoButtonStyle(.secondary, compact: true))
+                    .help(i18n.t("在访达中显示日志文件", "Reveal logs in Finder"))
+
+                Button(i18n.t("退出", "Quit")) { NSApp.terminate(nil) }
+                    .buttonStyle(DuoButtonStyle(.secondary, compact: true))
             }
-            .padding(.horizontal, 16)
+            .padding(.horizontal, 14)
             .padding(.vertical, 10)
         }
-        .frame(width: 440, height: 540)
+        .frame(width: 424, height: 610)
+        .background(DuoTheme.windowBackground)
     }
 
     @ViewBuilder
     private func permissionRow(_ title: String, granted: Bool, uncertain: Bool = false,
                                help: String, anchor: String,
                                request: (() -> Void)? = nil) -> some View {
-        HStack(alignment: .firstTextBaseline) {
+        HStack(alignment: .center, spacing: 8) {
             Image(systemName: uncertain ? "questionmark.circle.fill"
                             : granted ? "checkmark.circle.fill" : "xmark.circle.fill")
+                .font(.system(size: 14))
                 .foregroundStyle(uncertain ? .orange : granted ? .green : .red)
             VStack(alignment: .leading, spacing: 2) {
                 Text(title)
+                    .font(.system(size: 12.5, weight: .medium))
                 if uncertain || !granted {
                     Text(help)
-                        .font(.caption)
+                        .font(.system(size: 10.5))
                         .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
             Spacer()
             if uncertain || !granted {
                 if let request {
-                    Button("Grant…") { request() }
-                        .controlSize(.small)
-                        .help("Ask macOS for this permission. If the system dialog was already dismissed once, this registers the app under \(title) in System Settings — flip the toggle there.")
+                    Button(i18n.t("授权", "Grant")) { request() }
+                        .buttonStyle(DuoButtonStyle(.primary, compact: true))
                 }
-                Button("Open Settings") {
+                Button(i18n.t("设置", "Settings")) {
                     PermissionMonitor.openPrivacyPane(anchor)
                 }
-                .controlSize(.small)
+                .buttonStyle(DuoButtonStyle(.secondary, compact: true))
             }
         }
     }
 }
 
-/// One connected device: live status, throughput, reconnect + disconnect.
+/// One connected device: live status, transport pill, modern Control Center sliders.
 @MainActor
 struct SessionRow: View {
     let title: String
     @ObservedObject var session: DeviceSession
+    @ObservedObject private var i18n = AppLocalization.shared
     let controller: SenderController
     @State private var confirmingShutdown = false
     @State private var choosingDisplaySize = false
@@ -1428,6 +1520,10 @@ struct SessionRow: View {
         return .orange
     }
 
+    private var isWired: Bool {
+        session.transportLabel == "Cable" || session.transportLabel == "USB"
+    }
+
     private var volumeIconName: String {
         if session.remoteMuted || session.remoteVolume <= 0.001 {
             return "speaker.slash.fill"
@@ -1438,25 +1534,31 @@ struct SessionRow: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(alignment: .firstTextBaseline) {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .center, spacing: 9) {
                 Circle()
                     .fill(statusColor)
                     .frame(width: 9, height: 9)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(title)
-                    Text("\(session.transportLabel) · \(session.status)")
-                        .font(.caption)
+                    .shadow(color: statusColor.opacity(0.55), radius: 4)
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 6) {
+                        Text(title)
+                            .font(.system(size: 13.5, weight: .semibold))
+                        DuoBadge(
+                            i18n.localizedTransport(session.transportLabel),
+                            icon: isWired ? "bolt.fill" : "wifi",
+                            color: isWired ? DuoTheme.accentStart : .secondary
+                        )
+                    }
+                    Text(i18n.localizedStatus(session.status))
+                        .font(.system(size: 11))
                         .foregroundStyle(.secondary)
                         .lineLimit(2)
                 }
-                Spacer()
-                // A live session recovers on its own (liveness watchdog, redial,
-                // transport failover), so only a failed start gets a button.
+                Spacer(minLength: 4)
                 if session.failed {
-                    Button("Retry") { controller.retry(session) }
-                        .controlSize(.small)
-                        .help("Start this connection over")
+                    Button(i18n.t("重试", "Retry")) { controller.retry(session) }
+                        .buttonStyle(DuoButtonStyle(.primary, compact: true))
                 }
                 if session.powerActions.contains(.shutdown) {
                     Button {
@@ -1464,12 +1566,14 @@ struct SessionRow: View {
                     } label: {
                         Image(systemName: "power")
                     }
-                    .controlSize(.small)
-                    .help("Shut down \(title)")
-                    .confirmationDialog("Shut down \(title) now?", isPresented: $confirmingShutdown) {
-                        Button("Shut Down", role: .destructive) { session.sender.requestPower(.shutdown) }
+                    .buttonStyle(DuoIconButtonStyle(size: 26))
+                    .help(i18n.t("关闭 \(title)", "Shut down \(title)"))
+                    .confirmationDialog(i18n.t("立即关闭 \(title)？", "Shut down \(title) now?"),
+                                        isPresented: $confirmingShutdown) {
+                        Button(i18n.t("关机", "Shut Down"), role: .destructive) { session.sender.requestPower(.shutdown) }
                     } message: {
-                        Text("Apps on it with unsaved changes can still stop the shutdown.")
+                        Text(i18n.t("对方电脑上若有未保存的应用，仍可取消本次关机。",
+                                    "Apps on it with unsaved changes can still stop the shutdown."))
                     }
                 }
                 if !session.displaySizeOutcomes.isEmpty {
@@ -1478,71 +1582,80 @@ struct SessionRow: View {
                     } label: {
                         Image(systemName: "arrow.up.left.and.arrow.down.right")
                     }
-                    .controlSize(.small)
-                    .help("Display size of \(title)")
+                    .buttonStyle(DuoIconButtonStyle(size: 26))
+                    .help(i18n.t("调节 \(title) 的显示缩放", "Display size of \(title)"))
                     .popover(isPresented: $choosingDisplaySize, arrowEdge: .bottom) {
                         DisplaySizePicker(session: session)
                     }
                 }
-                Button("Disconnect") { controller.disconnect(session) }
-                    .controlSize(.small)
+                Button(i18n.t("断开", "Disconnect")) { controller.disconnect(session) }
+                    .buttonStyle(DuoButtonStyle(.destructive, compact: true))
             }
 
-            if session.remoteAudioControlSupported {
-                HStack(spacing: 8) {
-                    Button {
-                        session.toggleRemoteMute()
-                    } label: {
-                        Image(systemName: volumeIconName)
-                            .frame(width: 16)
+            if session.remoteAudioControlSupported || session.remoteDisplayControlSupported {
+                VStack(spacing: 8) {
+                    if session.remoteAudioControlSupported {
+                        HStack(spacing: 10) {
+                            Button {
+                                session.toggleRemoteMute()
+                            } label: {
+                                Image(systemName: volumeIconName)
+                                    .font(.system(size: 11.5, weight: .semibold))
+                                    .foregroundStyle(session.remoteMuted ? .secondary : DuoTheme.accentStart)
+                                    .frame(width: 18)
+                            }
+                            .buttonStyle(.plain)
+                            .help(session.remoteMuted
+                                  ? i18n.t("取消静音 \(title)", "Unmute \(title)")
+                                  : i18n.t("静音 \(title)", "Mute \(title)"))
+
+                            DuoSlider(
+                                value: Binding(
+                                    get: { session.remoteMuted ? 0 : session.remoteVolume },
+                                    set: { session.updateRemoteVolume($0) }),
+                                onEditingChanged: { editing in
+                                    session.setVolumeEditing(editing)
+                                }
+                            )
+                            .help(i18n.t("\(title) 的系统音量", "System volume on \(title)"))
+
+                            Text("\(Int((session.remoteMuted ? 0 : session.remoteVolume * 100).rounded()))%")
+                                .font(.system(size: 11, weight: .medium).monospacedDigit())
+                                .foregroundStyle(.secondary)
+                                .frame(width: 34, alignment: .trailing)
+                        }
                     }
-                    .buttonStyle(.borderless)
-                    .help(session.remoteMuted ? "Unmute \(title)" : "Mute \(title)")
 
-                    Slider(
-                        value: Binding(
-                            get: { session.remoteVolume },
-                            set: { session.updateRemoteVolume($0) }),
-                        in: 0...1,
-                        onEditingChanged: { editing in
-                            session.setVolumeEditing(editing)
+                    if session.remoteDisplayControlSupported {
+                        HStack(spacing: 10) {
+                            Image(systemName: session.remoteBrightness < 0.5 ? "sun.min.fill" : "sun.max.fill")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(DuoTheme.accentEnd)
+                                .frame(width: 18)
+
+                            DuoSlider(
+                                value: Binding(
+                                    get: { session.remoteBrightness },
+                                    set: { session.updateRemoteBrightness($0) }),
+                                onEditingChanged: { editing in
+                                    session.setBrightnessEditing(editing)
+                                }
+                            )
+                            .help(i18n.t("\(title) 的屏幕亮度", "Screen brightness on \(title)"))
+
+                            Text("\(Int((session.remoteBrightness * 100).rounded()))%")
+                                .font(.system(size: 11, weight: .medium).monospacedDigit())
+                                .foregroundStyle(.secondary)
+                                .frame(width: 34, alignment: .trailing)
                         }
-                    )
-                    .controlSize(.small)
-                    .help("System volume on \(title)")
-
-                    Text("\(Int((session.remoteMuted ? 0 : session.remoteVolume * 100).rounded()))%")
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                        .frame(width: 34, alignment: .trailing)
+                    }
                 }
-                .padding(.leading, 16)
-            }
-
-            if session.remoteDisplayControlSupported {
-                HStack(spacing: 8) {
-                    Image(systemName: session.remoteBrightness < 0.5 ? "sun.min.fill" : "sun.max.fill")
-                        .foregroundStyle(.secondary)
-                        .frame(width: 16)
-
-                    Slider(
-                        value: Binding(
-                            get: { session.remoteBrightness },
-                            set: { session.updateRemoteBrightness($0) }),
-                        in: 0...1,
-                        onEditingChanged: { editing in
-                            session.setBrightnessEditing(editing)
-                        }
-                    )
-                    .controlSize(.small)
-                    .help("Screen brightness on \(title)")
-
-                    Text("\(Int((session.remoteBrightness * 100).rounded()))%")
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                        .frame(width: 34, alignment: .trailing)
-                }
-                .padding(.leading, 16)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .background(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(DuoTheme.subtleFill)
+                )
             }
         }
     }
@@ -1551,29 +1664,54 @@ struct SessionRow: View {
 @MainActor
 private struct ScreensaverSettingsView: View {
     @ObservedObject var screensaver: IdleScreensaverController
+    @ObservedObject private var i18n = AppLocalization.shared
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Toggle("Idle screensaver", isOn: $screensaver.enabled)
-            if screensaver.enabled {
-                Picker("Start after", selection: $screensaver.idleMinutes) {
-                    ForEach(IdleScreensaverController.idleMinuteOptions, id: \.self) { mins in
-                        Text("\(mins) min").tag(mins)
+        VStack(alignment: .leading, spacing: 8) {
+            DuoToggleRow(
+                i18n.t("空闲低功耗屏保", "Idle Screensaver"),
+                subtitle: i18n.t("暗色悬浮时钟省电且保持后台运行，任意键鼠唤醒",
+                                 "Dark floating clock keeps tasks awake; any input wakes"),
+                isOn: $screensaver.enabled
+            )
+            HStack(spacing: 8) {
+                if screensaver.enabled {
+                    Menu {
+                        ForEach(IdleScreensaverController.idleMinuteOptions, id: \.self) { mins in
+                            Button {
+                                screensaver.idleMinutes = mins
+                            } label: {
+                                if screensaver.idleMinutes == mins {
+                                    Label(i18n.t("\(mins) 分钟后启动", "After \(mins) min"), systemImage: "checkmark")
+                                } else {
+                                    Text(i18n.t("\(mins) 分钟后启动", "After \(mins) min"))
+                                }
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "clock")
+                                .font(.system(size: 10.5))
+                            Text(i18n.t("\(screensaver.idleMinutes) 分钟", "\(screensaver.idleMinutes) min"))
+                                .font(.system(size: 11.5, weight: .medium))
+                        }
+                        .foregroundStyle(.primary)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4.5)
+                        .background(Capsule().fill(DuoTheme.subtleFill))
+                        .overlay(Capsule().strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.6))
                     }
+                    .menuStyle(.borderlessButton)
+                    .fixedSize()
                 }
-            }
-            HStack {
                 Button {
                     screensaver.startScreensaverNow()
                 } label: {
-                    Label("Start Screensaver", systemImage: "moon.stars.fill")
+                    Label(i18n.t("立即启动屏保", "Start Now"), systemImage: "moon.stars.fill")
                 }
-                .controlSize(.small)
+                .buttonStyle(DuoButtonStyle(.secondary, compact: true))
                 Spacer()
             }
-            Text("Shows a low-power dark floating clock while keeping background tasks awake. Any key or mouse input wakes straight back to your desktop.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
         }
     }
 }
@@ -1583,36 +1721,51 @@ private struct ScreensaverSettingsView: View {
 @MainActor
 struct DisplaySizePicker: View {
     @ObservedObject var session: DeviceSession
+    @ObservedObject private var i18n = AppLocalization.shared
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text("Display size").font(.headline)
-            Picker("Display size", selection: Binding(
-                get: { session.displaySize },
-                set: { session.setDisplaySize($0) })) {
-                ForEach(session.displaySizeOutcomes, id: \.choice) { outcome in
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text(outcome.choice.title)
-                        Text(caption(for: outcome))
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+        VStack(alignment: .leading, spacing: 8) {
+            Text(i18n.t("显示缩放", "Display Size"))
+                .font(.system(size: 13, weight: .semibold))
+                .padding(.bottom, 2)
+            ForEach(session.displaySizeOutcomes, id: \.choice) { outcome in
+                let selected = session.displaySize == outcome.choice
+                Button {
+                    session.setDisplaySize(outcome.choice)
+                } label: {
+                    HStack(spacing: 10) {
+                        Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                            .foregroundStyle(selected ? DuoTheme.accentStart : .secondary.opacity(0.5))
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(outcome.choice.title)
+                                .font(.system(size: 12.5, weight: selected ? .semibold : .medium))
+                                .foregroundStyle(.primary)
+                            Text(caption(for: outcome))
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
                     }
-                    .padding(.vertical, 2)
-                    .tag(outcome.choice)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 7)
+                    .background(
+                        RoundedRectangle(cornerRadius: 9, style: .continuous)
+                            .fill(selected ? DuoTheme.accentStart.opacity(0.11) : Color.clear)
+                    )
+                    .contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
             }
-            .pickerStyle(.radioGroup)
-            .labelsHidden()
         }
         .padding(14)
-        .fixedSize()
+        .frame(minWidth: 230)
         .onAppear { session.refreshDisplaySize() }
     }
 
     private func caption(for outcome: DisplaySizeOutcome) -> String {
         let sameAsDefault = outcome.choice != .default
             && outcome.desktop == session.displaySizeOutcomes.first(where: { $0.choice == .default })?.desktop
-        return outcome.caption + (sameAsDefault ? " (same as Default)" : "")
+        return outcome.caption + (sameAsDefault ? i18n.t("（与默认相同）", " (same as Default)") : "")
     }
 }
 

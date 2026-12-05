@@ -35,13 +35,13 @@ struct WiredCodecAdapter: Equatable {
 
     var prefersHEVC: Bool { mode == .hevcFallback }
 
-    init(heavyTileFrameBytes: Int = 4_000_000,
-         heavyFramesToSwitch: Int = 8,
-         minHevcHoldSeconds: TimeInterval = 4.0,
-         lowBitrateWindowSeconds: TimeInterval = 2.5,
+    init(heavyTileFrameBytes: Int = 7_500_000,
+         heavyFramesToSwitch: Int = 18,
+         minHevcHoldSeconds: TimeInterval = 8.0,
+         lowBitrateWindowSeconds: TimeInterval = 4.0,
          returnToTilesMaxMbps: Double = 6.0,
-         idleReturnSeconds: TimeInterval = 2.0,
-         cooldownSeconds: TimeInterval = 2.0) {
+         idleReturnSeconds: TimeInterval = 3.0,
+         cooldownSeconds: TimeInterval = 5.0) {
         self.heavyTileFrameBytes = heavyTileFrameBytes
         self.heavyFramesToSwitch = heavyFramesToSwitch
         self.minHevcHoldSeconds = minHevcHoldSeconds

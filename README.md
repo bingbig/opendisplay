@@ -1,8 +1,8 @@
 <div align="center">
 
-<img src="public/logo.png" width="128" alt="OpenDisplay app icon" />
+<img src="public/logo.png" width="128" alt="MacDuo app icon" />
 
-# OpenDisplay
+# MacDuo
 
 **Turn your spare devices into second monitors for your Mac — free, open source, no subscription.**
 

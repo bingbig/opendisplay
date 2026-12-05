@@ -250,6 +250,58 @@ final class TileCodecTests: XCTestCase {
         XCTAssertTrue(d10SteadyEncMs < 15.0, "10% 5K encode took \(d10SteadyEncMs)ms")
         XCTAssertTrue(d10SteadyDec.decodeMs < 15.0, "10% 5K decode took \(d10SteadyDec.decodeMs)ms")
     }
+
+    func testMultiSlotRingCatchupAcrossEightFrames() throws {
+        let w = 256, h = 256
+        let config = try VideoStreamConfiguration.make(
+            source: PixelSize(width: w, height: h),
+            quality: .best,
+            codec: VideoStreamConfiguration.lz4TilesCodec,
+            receiverCapabilities: [VideoCapability(codec: "lz4tiles", maxWidth: w, maxHeight: h, maxFrameRate: 60)]
+        )
+        let q = DispatchQueue(label: "test.tile.ring")
+        let encoder = TileEncoder(configuration: config, tileSize: 64, outputQueue: q)
+        defer { encoder.invalidate() }
+        let decoder = TileDecoder()
+
+        let buf = makeBGRA(width: w, height: h) { _, _ in (10, 20, 30, 255) }
+        func step() -> CVPixelBuffer {
+            let exp = expectation(description: "encode")
+            var out: TileEncoder.EncodedFrame?
+            encoder.encode(buf) { f in out = f; exp.fulfill() }
+            wait(for: [exp], timeout: 5.0)
+            let dec = decoder.decode(out!.data)!
+            return CMSampleBufferGetImageBuffer(dec.sampleBuffer)!
+        }
+
+        // Frame 0: keyframe (4x4 = 16 tiles).
+        assertBuffersPixelEqual(buf, step())
+
+        // Frames 1..8: mutate a different tile each frame across >4 ring slots
+        // and verify EVERY pixel in the entire frame survives catchup intact.
+        for f in 1...8 {
+            let tx = (f - 1) % 4
+            let ty = ((f - 1) / 4) % 4
+            let r = UInt8(40 + f * 20)
+            let g = UInt8(20 + f * 15)
+            let b = UInt8(200 - f * 15)
+            CVPixelBufferLockBaseAddress(buf, [])
+            let base = CVPixelBufferGetBaseAddress(buf)!.assumingMemoryBound(to: UInt8.self)
+            let stride = CVPixelBufferGetBytesPerRow(buf)
+            for y in (ty * 64)..<((ty + 1) * 64) {
+                let row = base.advanced(by: y * stride)
+                for x in (tx * 64)..<((tx + 1) * 64) {
+                    let off = x * 4
+                    row[off] = b
+                    row[off + 1] = g
+                    row[off + 2] = r
+                    row[off + 3] = 255
+                }
+            }
+            CVPixelBufferUnlockBaseAddress(buf, [])
+            assertBuffersPixelEqual(buf, step())
+        }
+    }
 }
 
 
@@ -261,12 +313,17 @@ final class WiredCodecAdapterTests: XCTestCase {
             XCTAssertNil(adapter.recordTileFrame(bytes: 120_000, now: t))
             t += 0.017
         }
+        // Scrolling dense webpages (~5 MB/frame) stays on lz4tiles without flashing.
+        for _ in 0..<25 {
+            XCTAssertNil(adapter.recordTileFrame(bytes: 5_000_000, now: t))
+            t += 0.025
+        }
         // Brief spike (opening a fullscreen photo) decays back without switching.
-        for _ in 0..<4 {
+        for _ in 0..<8 {
             XCTAssertNil(adapter.recordTileFrame(bytes: 12_000_000, now: t))
             t += 0.03
         }
-        for _ in 0..<10 {
+        for _ in 0..<15 {
             XCTAssertNil(adapter.recordTileFrame(bytes: 80_000, now: t))
             t += 0.017
         }
@@ -277,7 +334,7 @@ final class WiredCodecAdapterTests: XCTestCase {
         var adapter = WiredCodecAdapter()
         var t = 10.0
         var switched: WiredCodecAdapter.Action?
-        for _ in 0..<8 {
+        for _ in 0..<18 {
             switched = adapter.recordTileFrame(bytes: 15_000_000, now: t)
             t += 0.04
         }
@@ -285,7 +342,7 @@ final class WiredCodecAdapterTests: XCTestCase {
         XCTAssertTrue(adapter.prefersHEVC)
 
         // Active video at ~24 Mbps (100 KB @ 30 fps) stays on HEVC past hold window.
-        for _ in 0..<200 {
+        for _ in 0..<350 {
             XCTAssertNil(adapter.recordHEVCFrame(bytes: 100_000, now: t))
             t += 1.0 / 30.0
         }
@@ -293,7 +350,7 @@ final class WiredCodecAdapterTests: XCTestCase {
 
         // Video exits to normal desktop (~1.6 Mbps = 10 KB @ 20 fps) -> returns to lz4tiles.
         var returned: WiredCodecAdapter.Action?
-        for _ in 0..<80 {
+        for _ in 0..<120 {
             if let action = adapter.recordHEVCFrame(bytes: 10_000, now: t) {
                 returned = action
                 break
@@ -304,14 +361,14 @@ final class WiredCodecAdapterTests: XCTestCase {
         XCTAssertFalse(adapter.prefersHEVC)
 
         // Switch to HEVC again after cooldown, then pause/idle -> tick returns to lz4tiles.
-        t += 3.0
-        for _ in 0..<8 {
+        t += 6.0
+        for _ in 0..<18 {
             _ = adapter.recordTileFrame(bytes: 15_000_000, now: t)
             t += 0.04
         }
         XCTAssertEqual(adapter.mode, .hevcFallback)
-        t += 5.0
-        XCTAssertEqual(adapter.tick(now: t, secondsSinceLastCapture: 2.5), .switchToLZ4Tiles)
+        t += 9.0
+        XCTAssertEqual(adapter.tick(now: t, secondsSinceLastCapture: 3.5), .switchToLZ4Tiles)
         XCTAssertEqual(adapter.mode, .lz4Tiles)
     }
 }
@@ -415,5 +472,71 @@ final class CursorChannelAckTests: XCTestCase {
         udpConn.start(queue: queue)
 
         wait(for: [ackExp], timeout: 5.0)
+    }
+}
+
+final class ThunderboltBridgeConfigTests: XCTestCase {
+    func testDeterministicIPStaysInSubnetAndDiffersAcrossMachines() {
+        let ipA = ThunderboltBridgeConfig.deterministicIP(forSeed: "11111111-2222-3333-4444-555555555555")
+        let ipA2 = ThunderboltBridgeConfig.deterministicIP(forSeed: "11111111-2222-3333-4444-555555555555")
+        let ipB = ThunderboltBridgeConfig.deterministicIP(forSeed: "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE")
+        XCTAssertEqual(ipA, ipA2)
+        XCTAssertTrue(ipA != ipB)
+        for ip in [ipA, ipB] {
+            XCTAssertTrue(ip.hasPrefix("10.254."))
+            let parts = ip.split(separator: ".").compactMap { Int($0) }
+            XCTAssertEqual(parts.count, 4)
+            XCTAssertTrue((1...254).contains(parts[2]))
+            XCTAssertTrue((1...254).contains(parts[3]))
+        }
+    }
+
+    func testParsesServiceNameAndModesAcrossLocales() {
+        let enOrder = """
+        An asterisk (*) denotes that a network service is disabled.
+        (1) Thunderbolt Bridge
+        (Hardware Port: Thunderbolt Bridge, Device: bridge0)
+
+        (2) Wi-Fi
+        (Hardware Port: Wi-Fi, Device: en0)
+        """
+        XCTAssertEqual(ThunderboltBridgeConfig.parseThunderboltServiceName(fromServiceOrder: enOrder),
+                       "Thunderbolt Bridge")
+
+        let zhOrder = """
+        (*) 禁用雷雳网桥
+        (Hardware Port: Thunderbolt Bridge, Device: bridge0)
+
+        (1) 雷雳网桥
+        (Hardware Port: 雷雳网桥, Device: bridge0)
+        """
+        XCTAssertEqual(ThunderboltBridgeConfig.parseThunderboltServiceName(fromServiceOrder: zhOrder),
+                       "雷雳网桥")
+
+        let dhcpInfo = """
+        DHCP Configuration
+        IP address: 169.254.233.253
+        Subnet mask: 255.255.0.0
+        Router: (null)
+        """
+        XCTAssertEqual(ThunderboltBridgeConfig.parseServiceInfo(dhcpInfo, serviceName: "Thunderbolt Bridge"),
+                       .dhcp(serviceName: "Thunderbolt Bridge", currentIP: "169.254.233.253"))
+
+        let optimizedInfo = """
+        Manual Configuration
+        IP address: 10.254.42.17
+        Subnet mask: 255.255.0.0
+        Router: (null)
+        """
+        XCTAssertEqual(ThunderboltBridgeConfig.parseServiceInfo(optimizedInfo, serviceName: "Thunderbolt Bridge"),
+                       .optimized(serviceName: "Thunderbolt Bridge", ip: "10.254.42.17"))
+
+        let customInfo = """
+        Manual Configuration
+        IP address: 192.168.100.5
+        Subnet mask: 255.255.255.0
+        """
+        XCTAssertEqual(ThunderboltBridgeConfig.parseServiceInfo(customInfo, serviceName: "Thunderbolt Bridge"),
+                       .customStatic(serviceName: "Thunderbolt Bridge", ip: "192.168.100.5"))
     }
 }

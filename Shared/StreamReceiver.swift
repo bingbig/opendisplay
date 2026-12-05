@@ -252,7 +252,7 @@ final class StreamReceiver: ObservableObject {
     // needs an entitlement Apple gates behind approval and personal teams
     // can't get), so this is user-editable in Settings. The USB picker gets
     // the real name host-side via lockdownd regardless.
-    var serviceName = "OpenDisplay"
+    var serviceName = "MacDuo"
 
     // Platform identity, injected at init so this file stays UI-framework-free.
     /// "iPhone" / "iPad" / "Mac" — announced in the hello (the sender names
@@ -908,7 +908,7 @@ final class StreamReceiver: ObservableObject {
         addrWatchTimer?.cancel()
         if advertisesAddresses {
             let addrWatch = DispatchSource.makeTimerSource(queue: queue)
-            addrWatch.schedule(deadline: .now() + 5.0, repeating: 5.0)
+            addrWatch.schedule(deadline: .now() + 1.5, repeating: 1.5)
             addrWatch.setEventHandler { [weak self] in
                 guard let self, let conn = self.connection, conn.state == .ready else { return }
                 let now = Self.reachableAddresses()
@@ -1012,7 +1012,10 @@ final class StreamReceiver: ObservableObject {
                 pps = nil
                 formatDesc = nil
                 tileDecoder.reset()
-                displayLayer.flushAndRemoveImage()
+                // Keep the last rendered frame visible during in-session codec
+                // switches so the screen does not flash black while the new
+                // encoder starts.
+                displayLayer.flush()
             }
             let width = obj["width"] as? Int ?? 0
             let height = obj["height"] as? Int ?? 0
@@ -1437,7 +1440,7 @@ final class StreamReceiver: ObservableObject {
             }
         }
         if formatDesc == nil, let sps, let pps, streamCodec != "hevc" || vps != nil {
-            displayLayer.flushAndRemoveImage()   // drop the previous format's last image
+            displayLayer.flush()   // keep the previous frame on screen until the new format renders
             if streamCodec == "hevc", let vps {
                 buildHEVCFormatDescription(vps: vps, sps: sps, pps: pps)
             } else if streamCodec == "h264" {

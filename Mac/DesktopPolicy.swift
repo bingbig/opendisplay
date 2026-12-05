@@ -23,10 +23,10 @@ enum DisplaySize: String, CaseIterable {
 
     var title: String {
         switch self {
-        case .largerText: return "Larger Text"
-        case .default: return "Default"
-        case .moreSpace: return "More Space"
-        case .native: return "Native (1x)"
+        case .largerText: return L("更大字体", "Larger Text")
+        case .default: return L("默认", "Default")
+        case .moreSpace: return L("更多空间", "More Space")
+        case .native: return L("原生 (1x)", "Native (1x)")
         }
     }
 }

@@ -23,13 +23,13 @@
 	<key>LSApplicationCategoryType</key>
 	<string>public.app-category.utilities</string>
 	<key>NSAppleEventsUsageDescription</key>
-	<string>OpenDisplay Receiver shuts this Mac down when the connected Mac asks it to.</string>
+	<string>MacDuo Receiver shuts this Mac down when the connected Mac asks it to.</string>
 	<key>NSBonjourServices</key>
 	<array>
 		<string>_opensidecar._tcp</string>
 	</array>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>OpenDisplay Receiver advertises itself on the local network so another Mac can connect and use this Mac as a display.</string>
+	<string>MacDuo Receiver advertises itself on the local network so another Mac can connect and use this Mac as a display.</string>
 	<key>NSPrincipalClass</key>
 	<string>NSApplication</string>
 	<key>SUEnableAutomaticChecks</key>

@@ -5,6 +5,7 @@ import AppKit
 /// pipeline streams continuously — without it, ScreenCaptureKit emits nothing
 /// while the screen is static and steady-state latency can't be measured.
 /// Enable with `defaults write com.peetzweg.opensidecar.mac testPattern -bool true`.
+@available(macOS 14.0, *)
 @MainActor
 enum TestPattern {
     // One window per virtual display — multi-device sessions each get their
@@ -39,6 +40,7 @@ enum TestPattern {
     }
 }
 
+@available(macOS 14.0, *)
 private struct PatternView: View {
     var body: some View {
         TimelineView(.animation) { context in

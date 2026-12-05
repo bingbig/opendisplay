@@ -1,10 +1,9 @@
 import SwiftUI
 import Network
 import Combine
-import Sparkle
 
-/// How the app presents itself. One bundle, switched at runtime via the
-/// activation policy — like Raycast/Hammerspoon style background agents.
+/// How the app presents itself when running in Sender mode. One bundle,
+/// switched at runtime via the activation policy.
 enum AppPresentation: String, CaseIterable {
     case menuBar, dock, background
 
@@ -14,67 +13,6 @@ enum AppPresentation: String, CaseIterable {
         case .dock: return L("程序坞 (Dock)", "Dock")
         case .background: return L("仅后台运行", "Background only")
         }
-    }
-}
-
-@main
-struct OpenSidecarMacApp: App {
-    @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
-    @StateObject private var controller = SenderController.shared
-
-    var body: some Scene {
-        MenuBarExtra(isInserted: Binding(
-            get: { controller.presentation == .menuBar },
-            set: { _ in }
-        )) {
-            ContentView(controller: controller)
-        } label: {
-            Image(systemName: controller.running
-                  ? "rectangle.on.rectangle.fill" : "rectangle.on.rectangle")
-        }
-        .menuBarExtraStyle(.window)
-    }
-}
-
-final class AppDelegate: NSObject, NSApplicationDelegate {
-    func applicationDidFinishLaunching(_ notification: Notification) {
-        let presentation = SenderController.shared.presentation
-        NSApp.setActivationPolicy(presentation == .dock ? .regular : .accessory)
-        if presentation != .menuBar {
-            MainWindow.show()
-        }
-    }
-
-    // Background/Dock modes: opening the app again (Spotlight, Finder, Dock
-    // click) brings up the control window — Hammerspoon-style.
-    func applicationShouldHandleReopen(_ sender: NSApplication,
-                                       hasVisibleWindows: Bool) -> Bool {
-        MainWindow.show()
-        return false
-    }
-}
-
-/// The control panel as a regular window, for Dock/background presentation.
-@MainActor
-enum MainWindow {
-    private static var window: NSWindow?
-
-    static func show() {
-        if window == nil {
-            let w = NSWindow(
-                contentRect: NSRect(x: 0, y: 0, width: 424, height: 610),
-                styleMask: [.titled, .closable, .miniaturizable],
-                backing: .buffered, defer: false)
-            w.title = "MacDuo"
-            w.titlebarAppearsTransparent = true
-            w.contentView = NSHostingView(
-                rootView: ContentView(controller: SenderController.shared))
-            w.isReleasedWhenClosed = false
-            w.center()
-            window = w
-        }
-        window?.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
     }
 }
 
@@ -98,6 +36,7 @@ enum ConnectionTarget: Hashable {
 /// and the per-device status the UI shows. Each session owns a full pipeline
 /// — virtual display, capture, encoder, socket — so devices are independent:
 /// one disconnecting never stalls the others.
+@available(macOS 14.0, *)
 @MainActor
 final class DeviceSession: ObservableObject, Identifiable {
     nonisolated let id: String
@@ -257,6 +196,7 @@ final class DeviceSession: ObservableObject, Identifiable {
     }
 }
 
+@available(macOS 14.0, *)
 @MainActor
 final class SenderController: ObservableObject {
     static let shared = SenderController()
@@ -265,10 +205,6 @@ final class SenderController: ObservableObject {
         rawValue: UserDefaults.standard.string(forKey: "presentation") ?? "") ?? .menuBar {
         didSet {
             UserDefaults.standard.set(presentation.rawValue, forKey: "presentation")
-            NSApp.setActivationPolicy(presentation == .dock ? .regular : .accessory)
-            // Never strand the user without UI: leaving menu-bar mode opens
-            // the window immediately.
-            if presentation != .menuBar { MainWindow.show() }
         }
     }
 
@@ -356,7 +292,9 @@ final class SenderController: ObservableObject {
     // appears later was brought near the Mac mid-session, which is a user
     // action to confirm, not auto-grab.
     private var wifiAutoConnectArmed = false
-    private let wifiAutoConnectDeadline = Date().addingTimeInterval(12)
+    private var wifiAutoConnectDeadline = Date.distantPast
+    private var isActive = false
+    private var autoConnectArmTask: Task<Void, Never>?
     // Services whose Bonjour record is currently seen over the direct
     // host-to-host cable. Plugging that cable in is a deliberate act, so a
     // record newly gaining such an interface connects like a cabled iPhone
@@ -391,6 +329,13 @@ final class SenderController: ObservableObject {
         screensaver.onBroadcastMode = { [weak self] mode in
             self?.sessions.forEach { $0.sender.setScreensaverMode(mode) }
         }
+    }
+
+    func activate() {
+        guard !isActive else { return }
+        isActive = true
+        wifiAutoConnectArmed = false
+        wifiAutoConnectDeadline = Date().addingTimeInterval(12)
         startBrowsing()
         usbWatcher = UsbmuxDeviceWatcher { [weak self] devices in
             self?.usbmuxDevices = devices
@@ -400,11 +345,39 @@ final class SenderController: ObservableObject {
             self?.accessoryDevices = devices
             self?.wiredDevicesChanged()
         }
-        Task { @MainActor in
+        autoConnectArmTask?.cancel()
+        autoConnectArmTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .seconds(2))
+            guard let self, self.isActive else { return }
             self.wifiAutoConnectArmed = true
             self.autoConnect()
         }
+    }
+
+    /// Cleanly stop all sender pipelines and discovery when switching to Receiver
+    /// mode (without forgetting previously remembered Wi-Fi receivers).
+    func suspend() {
+        guard isActive else { return }
+        isActive = false
+        autoConnectArmTask?.cancel()
+        autoConnectArmTask = nil
+        browserRestart?.cancel()
+        browserRestart = nil
+        browser?.cancel()
+        browser = nil
+        usbWatcher = nil
+        accessoryWatcher = nil
+        sessions.forEach {
+            LocalAudioMuteController.shared.removeSession(sessionID: $0.id)
+            $0.sender.stop()
+        }
+        sessions.removeAll()
+        discovered.removeAll()
+        usbmuxDevices.removeAll()
+        accessoryDevices.removeAll()
+        usbDevices.removeAll()
+        onDirectCable.removeAll()
+        seenWiFiServices.removeAll()
     }
 
     private func startBrowsing() {
@@ -1128,6 +1101,7 @@ final class SenderController: ObservableObject {
 
 /// Polls the permission states the app depends on so the UI can surface
 /// exactly what's missing instead of failing silently.
+@available(macOS 14.0, *)
 @MainActor
 final class PermissionMonitor: ObservableObject {
     @Published var screenRecording = false
@@ -1166,7 +1140,8 @@ final class PermissionMonitor: ObservableObject {
     }
 }
 
-struct ContentView: View {
+@available(macOS 14.0, *)
+struct SenderRolePanel: View {
     @ObservedObject var controller: SenderController
     @ObservedObject private var i18n = AppLocalization.shared
     @ObservedObject private var tb = ThunderboltBridgeController.shared
@@ -1179,39 +1154,18 @@ struct ContentView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            // Hero Header
-            HStack(spacing: 12) {
-                Image(nsImage: NSApp.applicationIconImage)
-                    .resizable()
-                    .interpolation(.high)
-                    .frame(width: 44, height: 44)
-                    .shadow(color: DuoTheme.accentStart.opacity(0.22), radius: 6, x: 0, y: 2)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("MacDuo")
-                        .font(.system(size: 17, weight: .bold, design: .rounded))
-                    Text(i18n.t("将闲置 Mac、iPad、iPhone 变成扩展副屏",
-                                "Turn spare Macs, iPads & iPhones into displays"))
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                }
-                Spacer(minLength: 6)
-                DuoLanguagePill()
-                if controller.running {
-                    Button(i18n.t("全部断开", "Stop All")) { controller.disconnectAll() }
-                        .buttonStyle(DuoButtonStyle(.destructive, compact: true))
-                }
-            }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 14)
-
-            DuoDivider()
-
             // Modern Card Scroll Canvas
             ScrollView(.vertical, showsIndicators: false) {
                 VStack(alignment: .leading, spacing: 12) {
                     // 1. Devices
-                    DuoSectionTitle(i18n.t("可用设备", "Devices"), systemImage: "display.2")
+                    HStack {
+                        DuoSectionTitle(i18n.t("可用设备", "Devices"), systemImage: "display.2")
+                        Spacer()
+                        if controller.running {
+                            Button(i18n.t("全部断开", "Stop All")) { controller.disconnectAll() }
+                                .buttonStyle(DuoButtonStyle(.destructive, compact: true))
+                        }
+                    }
                     DuoCard(padding: 12) {
                         if controller.deviceEntries.isEmpty {
                             HStack(spacing: 10) {
@@ -1461,8 +1415,6 @@ struct ContentView: View {
             .padding(.horizontal, 14)
             .padding(.vertical, 10)
         }
-        .frame(width: 424, height: 610)
-        .background(DuoTheme.windowBackground)
     }
 
     @ViewBuilder
@@ -1500,6 +1452,7 @@ struct ContentView: View {
 }
 
 /// One connected device: live status, transport pill, modern Control Center sliders.
+@available(macOS 14.0, *)
 @MainActor
 struct SessionRow: View {
     let title: String
@@ -1661,6 +1614,7 @@ struct SessionRow: View {
     }
 }
 
+@available(macOS 14.0, *)
 @MainActor
 private struct ScreensaverSettingsView: View {
     @ObservedObject var screensaver: IdleScreensaverController
@@ -1718,6 +1672,7 @@ private struct ScreensaverSettingsView: View {
 
 /// The per-device desktop size, macOS Displays style: each choice with the
 /// exact desktop it gives underneath, and the stream when it is not 1:1.
+@available(macOS 14.0, *)
 @MainActor
 struct DisplaySizePicker: View {
     @ObservedObject var session: DeviceSession

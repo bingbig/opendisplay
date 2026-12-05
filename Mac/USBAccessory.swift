@@ -26,6 +26,7 @@ import IOUSBHost
 import Network
 import os
 
+@available(macOS 14.0, *)
 enum AOA {
     static let googleVendorID = 0x18D1
     static let appleVendorID = 0x05AC
@@ -310,6 +311,7 @@ enum AOA {
 }
 
 /// Bridges one loopback TCP connection to the accessory's bulk pipes.
+@available(macOS 14.0, *)
 final class AccessoryRelay {
     private static let live = OSAllocatedUnfairLock(initialState: [String: AccessoryRelay]())
 

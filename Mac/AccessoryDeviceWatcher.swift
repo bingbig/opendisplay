@@ -26,6 +26,7 @@
 import Foundation
 import IOKit
 
+@available(macOS 14.0, *)
 @MainActor
 final class AccessoryDeviceWatcher {
     private static let detachGrace: Duration = .seconds(6)

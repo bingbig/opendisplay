@@ -43,10 +43,16 @@ targets:
   OpenSidecarMac:
     type: application
     platform: macOS
-    deploymentTarget: "14.0"
+    deploymentTarget: "12.0"
     sources:
       - Mac
       - Shared
+      - path: MacReceiver
+        excludes:
+          - OpenSidecarMacReceiverApp.swift
+          - Assets.xcassets
+          - Info.plist
+          - OpenSidecarMacReceiver.entitlements
     dependencies:
       - package: Sparkle
     info:
@@ -57,7 +63,8 @@ targets:
         CFBundleShortVersionString: "$(MARKETING_VERSION)"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         LSUIElement: true
-        NSLocalNetworkUsageDescription: MacDuo connects to your iPad or iPhone over the local network in WiFi mode.
+        NSLocalNetworkUsageDescription: MacDuo connects to your Macs, iPads, or iPhones over the local network in WiFi mode.
+        NSAppleEventsUsageDescription: MacDuo shuts this Mac down when running as a Receiver and the connected Mac asks it to.
         NSBonjourServices: ["_opensidecar._tcp"]
         LSApplicationCategoryType: public.app-category.utilities
         # --- Sparkle auto-update (issue #52) ---
@@ -175,6 +182,7 @@ targets:
       - Mac/Usbmux.swift
       - Mac/TestPatternWindow.swift
       - Shared/AppLanguage.swift
+      - Shared/AppRole.swift
       - Shared/MacDuoUI.swift
       - Shared/ThunderboltBridgeConfig.swift
       - Shared/AppStore.swift

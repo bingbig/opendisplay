@@ -214,6 +214,7 @@ enum Usbmux {
 /// Long-lived Listen subscription: keeps the wired device list current for
 /// the connection picker (attach/detach events, names resolved best-effort
 /// via lockdown) and re-subscribes if the daemon connection drops.
+@available(macOS 14.0, *)
 @MainActor
 final class UsbmuxDeviceWatcher {
     private let queue = DispatchQueue(label: "usbmux.watcher")

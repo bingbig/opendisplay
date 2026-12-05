@@ -6,6 +6,7 @@ import CoreGraphics
 /// W×H gets a virtual display of (W/2)×(H/2) points backed by a W×H framebuffer.
 /// A non-Retina receiver panel gets a 1x display instead (`scale` 1), whose
 /// points are its pixels, so it is streamed 1:1 like the panel's own desktop.
+@available(macOS 14.0, *)
 final class VirtualDisplay {
 
     // CGVirtualDisplay's descriptor ceiling is immutable even though its mode
@@ -364,6 +365,7 @@ final class VirtualDisplay {
 /// and the survivor's mode list stops matching its mode. Unit numbers are
 /// never renumbered once assigned, so the only way back to unique numbers is
 /// to recreate the displays in order.
+@available(macOS 14.0, *)
 enum DisplayUnits {
     /// The other display already holding `id`'s unit number, once `id` is
     /// online (its unit reads as `UInt32.max` for a moment after creation).

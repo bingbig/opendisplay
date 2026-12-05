@@ -540,3 +540,22 @@ final class ThunderboltBridgeConfigTests: XCTestCase {
                        .customStatic(serviceName: "Thunderbolt Bridge", ip: "192.168.100.5"))
     }
 }
+
+final class AppRoleTests: XCTestCase {
+    func testRolePersistenceAndMacOS12Fallback() {
+        let suiteName = "AppRoleTests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        XCTAssertNil(AppRole.loadSaved(from: defaults))
+        AppRole.save(.receiver, to: defaults)
+        XCTAssertEqual(AppRole.loadSaved(from: defaults), .receiver)
+        AppRole.save(.sender, to: defaults)
+        XCTAssertEqual(AppRole.loadSaved(from: defaults), .sender)
+
+        // macOS 12/13 clamp: saved sender clamps safely to receiver.
+        XCTAssertEqual(AppRole.effectiveRole(.sender, senderSupported: false), .receiver)
+        XCTAssertEqual(AppRole.effectiveRole(.receiver, senderSupported: false), .receiver)
+        XCTAssertEqual(AppRole.effectiveRole(.sender, senderSupported: true), .sender)
+    }
+}

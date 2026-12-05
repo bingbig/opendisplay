@@ -251,3 +251,169 @@ final class TileCodecTests: XCTestCase {
         XCTAssertTrue(d10SteadyDec.decodeMs < 15.0, "10% 5K decode took \(d10SteadyDec.decodeMs)ms")
     }
 }
+
+
+final class WiredCodecAdapterTests: XCTestCase {
+    func testDesktopTrafficAndSingleSpikesStayOnLZ4Tiles() {
+        var adapter = WiredCodecAdapter()
+        var t = 10.0
+        for _ in 0..<60 {
+            XCTAssertNil(adapter.recordTileFrame(bytes: 120_000, now: t))
+            t += 0.017
+        }
+        // Brief spike (opening a fullscreen photo) decays back without switching.
+        for _ in 0..<4 {
+            XCTAssertNil(adapter.recordTileFrame(bytes: 12_000_000, now: t))
+            t += 0.03
+        }
+        for _ in 0..<10 {
+            XCTAssertNil(adapter.recordTileFrame(bytes: 80_000, now: t))
+            t += 0.017
+        }
+        XCTAssertEqual(adapter.mode, .lz4Tiles)
+    }
+
+    func testSustainedFullscreenVideoSwitchesToHEVCAndReturnsOnLowBitrateOrIdle() {
+        var adapter = WiredCodecAdapter()
+        var t = 10.0
+        var switched: WiredCodecAdapter.Action?
+        for _ in 0..<8 {
+            switched = adapter.recordTileFrame(bytes: 15_000_000, now: t)
+            t += 0.04
+        }
+        XCTAssertEqual(switched, .switchToHEVC)
+        XCTAssertTrue(adapter.prefersHEVC)
+
+        // Active video at ~24 Mbps (100 KB @ 30 fps) stays on HEVC past hold window.
+        for _ in 0..<200 {
+            XCTAssertNil(adapter.recordHEVCFrame(bytes: 100_000, now: t))
+            t += 1.0 / 30.0
+        }
+        XCTAssertEqual(adapter.mode, .hevcFallback)
+
+        // Video exits to normal desktop (~1.6 Mbps = 10 KB @ 20 fps) -> returns to lz4tiles.
+        var returned: WiredCodecAdapter.Action?
+        for _ in 0..<80 {
+            if let action = adapter.recordHEVCFrame(bytes: 10_000, now: t) {
+                returned = action
+                break
+            }
+            t += 0.05
+        }
+        XCTAssertEqual(returned, .switchToLZ4Tiles)
+        XCTAssertFalse(adapter.prefersHEVC)
+
+        // Switch to HEVC again after cooldown, then pause/idle -> tick returns to lz4tiles.
+        t += 3.0
+        for _ in 0..<8 {
+            _ = adapter.recordTileFrame(bytes: 15_000_000, now: t)
+            t += 0.04
+        }
+        XCTAssertEqual(adapter.mode, .hevcFallback)
+        t += 5.0
+        XCTAssertEqual(adapter.tick(now: t, secondsSinceLastCapture: 2.5), .switchToLZ4Tiles)
+        XCTAssertEqual(adapter.mode, .lz4Tiles)
+    }
+}
+
+final class CursorChannelAckTests: XCTestCase {
+    override func setUp() {
+        super.setUp()
+        Log.captureForTesting { _ in }
+    }
+
+    override func tearDown() {
+        Log.captureForTesting(nil)
+        super.tearDown()
+    }
+
+    /// Regression test: when TCP delivers cursor sequence `s=1` before the UDP
+    /// probe with the same `s=1` arrives (the common case on a 1 ms Thunderbolt
+    /// link), the receiver must STILL reply `cursorAck` so UDP takes over.
+    func testUDPCursorAckSentEvenWhenTCPDeliveredSameSequenceFirst() {
+        let port = UInt16.random(in: 35000...43000)
+        let receiver = StreamReceiver(displayLayer: AVSampleBufferDisplayLayer(),
+                                      deviceKind: "Mac",
+                                      fallbackServiceName: "CursorAckTest")
+        receiver.setAudioEnabled(false)
+        receiver.start(port: port)
+        defer { receiver.stop() }
+
+        Thread.sleep(forTimeInterval: 0.25)
+
+        let queue = DispatchQueue(label: "test.cursor.ack")
+        let tcp = NWProtocolTCP.Options()
+        tcp.noDelay = true
+        let tcpConn = NWConnection(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: port)!,
+                                   using: NWParameters(tls: nil, tcp: tcp))
+        defer { tcpConn.cancel() }
+
+        let helloExp = expectation(description: "received hello with cursorPort")
+        let ackExp = expectation(description: "received cursorAck over TCP")
+        var cursorPort: UInt16 = 0
+        var recvBuf = Data()
+        var sawHello = false
+        var sawAck = false
+
+        func sendTCPJSON(_ text: String) {
+            let payload = Data(text.utf8)
+            var lenBE = UInt32(payload.count).bigEndian
+            var frame = Data(bytes: &lenBE, count: 4)
+            frame.append(payload)
+            tcpConn.send(content: frame, completion: .contentProcessed { _ in })
+        }
+
+        func pumpTCP() {
+            tcpConn.receive(minimumIncompleteLength: 1, maximumLength: 65536) { data, _, _, error in
+                guard error == nil, let data, !data.isEmpty else { return }
+                recvBuf.append(data)
+                while recvBuf.count >= 4 {
+                    let len = recvBuf.prefix(4).withUnsafeBytes {
+                        Int(UInt32(bigEndian: $0.loadUnaligned(as: UInt32.self)))
+                    }
+                    guard recvBuf.count >= 4 + len else { break }
+                    let payload = Data(recvBuf.dropFirst(4).prefix(len))
+                    recvBuf.removeFirst(4 + len)
+                    if let obj = try? JSONSerialization.jsonObject(with: payload) as? [String: Any],
+                       let type = obj["type"] as? String {
+                        if type == "hello", let cp = obj["cursorPort"] as? Int, !sawHello {
+                            sawHello = true
+                            cursorPort = UInt16(cp)
+                            helloExp.fulfill()
+                        } else if type == "cursorAck", !sawAck {
+                            sawAck = true
+                            ackExp.fulfill()
+                        }
+                    }
+                }
+                pumpTCP()
+            }
+        }
+
+        tcpConn.stateUpdateHandler = { state in
+            if case .ready = state { pumpTCP() }
+        }
+        tcpConn.start(queue: queue)
+
+        wait(for: [helloExp], timeout: 5.0)
+        XCTAssertTrue(cursorPort > 0)
+
+        // 1. Send s=1 over TCP first so receiver advances lastCursorSeq to 1.
+        let cursorMsg = "{\"type\":\"cursor\",\"x\":0.5000,\"y\":0.5000,\"v\":1,\"s\":1}"
+        sendTCPJSON(cursorMsg)
+        Thread.sleep(forTimeInterval: 0.15)
+
+        // 2. Now send the exact same s=1 probe over UDP -> receiver must still ack!
+        let udpConn = NWConnection(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: cursorPort)!,
+                                   using: .udp)
+        defer { udpConn.cancel() }
+        udpConn.stateUpdateHandler = { state in
+            if case .ready = state {
+                udpConn.send(content: Data(cursorMsg.utf8), completion: .contentProcessed { _ in })
+            }
+        }
+        udpConn.start(queue: queue)
+
+        wait(for: [ackExp], timeout: 5.0)
+    }
+}

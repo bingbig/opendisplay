@@ -87,6 +87,14 @@ final class MacSender: NSObject, SCStreamOutput {
     private var tileEncoder: TileEncoder? { tileEncoderReference.current }
     private let lz4TilesEnabled = UserDefaults.standard.object(forKey: "lz4tiles") == nil
         || UserDefaults.standard.bool(forKey: "lz4tiles")
+    private let adaptiveWiredCodecEnabled = UserDefaults.standard.object(forKey: "adaptiveCodec") == nil
+        || UserDefaults.standard.bool(forKey: "adaptiveCodec")
+    private var wiredCodecAdapterStorage = WiredCodecAdapter()
+    private var wiredCodecPrefersHEVC: Bool {
+        pipelineLock.lock()
+        defer { pipelineLock.unlock() }
+        return adaptiveWiredCodecEnabled && wiredCodecAdapterStorage.prefersHEVC
+    }
     private var connection: NWConnection?
     private var virtualDisplay: VirtualDisplay? {
         didSet {
@@ -654,7 +662,7 @@ final class MacSender: NSObject, SCStreamOutput {
         let codec = VideoStreamConfiguration.preferredCodec(
             receiverCapabilities: info.videoCaps,
             senderEncodesHEVC: Self.hardwareHEVCEncoder && !hevcEncoderFailed,
-            preferLZ4Tiles: lz4TilesEnabled && currentPathIsWired)
+            preferLZ4Tiles: lz4TilesEnabled && currentPathIsWired && !wiredCodecPrefersHEVC)
         guard codec == VideoStreamConfiguration.hevcCodec else { return codec }
         guard let best = try? VideoStreamConfiguration.make(
             source: source, quality: .best, codec: codec,
@@ -1904,6 +1912,9 @@ final class MacSender: NSObject, SCStreamOutput {
             }
             Task { @MainActor in self.onTransportPath?(wired) }
             if wasWired != wired, stream != nil, let info = lastHello {
+                pipelineLock.lock()
+                wiredCodecAdapterStorage.reset()
+                pipelineLock.unlock()
                 let wanted = preferredCodec(for: info, source: info.facts.pixels)
                 if activeStreamConfigurationSnapshot?.codec != wanted {
                     Log.info("transport path changed (wired=\(wired)) — switching stream codec to \(wanted.uppercased())")
@@ -2395,6 +2406,19 @@ final class MacSender: NSObject, SCStreamOutput {
                 self.encode(pixelBuffer, pts: CMClockGetTime(CMClockGetHostTimeClock()),
                             generation: self.captureGenerationNow)
             }
+            if self.connectionReady, self.currentPathIsWired, self.adaptiveWiredCodecEnabled,
+               self.activeStreamConfigurationSnapshot?.codec == VideoStreamConfiguration.hevcCodec,
+               self.stream != nil {
+                let now = ProcessInfo.processInfo.systemUptime
+                let idle = Date().timeIntervalSince(self.lastCaptureAt)
+                self.pipelineLock.lock()
+                let action = self.wiredCodecAdapterStorage.tick(now: now, secondsSinceLastCapture: idle)
+                self.pipelineLock.unlock()
+                if action == .switchToLZ4Tiles {
+                    Log.info("wired video load settled — switching back from HEVC to LZ4TILES")
+                    self.scheduleReconfigure()
+                }
+            }
             self.scheduleWatchdog()
         }
     }
@@ -2553,6 +2577,21 @@ final class MacSender: NSObject, SCStreamOutput {
                 // ack round-trip must not wait for that.
                 self.cursorQueue.async { [weak self] in
                     guard let self else { return }
+                    if self.lastCursorSent.visible {
+                        self.sendCursor(String(format: "\"x\":%.4f,\"y\":%.4f,\"v\":1",
+                                              self.lastCursorSent.x, self.lastCursorSent.y))
+                    } else {
+                        self.sendCursor("\"v\":0")
+                    }
+                }
+                // Retry the UDP probe once at +0.5s if unconfirmed (e.g. if the
+                // first datagram arrived before the receiver's flow opened).
+                self.cursorQueue.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                    guard let self else { return }
+                    self.cursorNetworkLock.lock()
+                    let stillWaiting = self.cursorConnection === udp && !self.cursorChannelConfirmed
+                    self.cursorNetworkLock.unlock()
+                    guard stillWaiting else { return }
                     if self.lastCursorSent.visible {
                         self.sendCursor(String(format: "\"x\":%.4f,\"y\":%.4f,\"v\":1",
                                               self.lastCursorSent.x, self.lastCursorSent.y))
@@ -2908,12 +2947,19 @@ final class MacSender: NSObject, SCStreamOutput {
         // see `VideoEncoder.specifications`. (`-lowlatency NO` for A/B.)
         let lowLatency = UserDefaults.standard.object(forKey: "lowlatency") == nil
             || UserDefaults.standard.bool(forKey: "lowlatency")
+        // On wired links, give HEVC generous headroom (50 Mbps at Best) so
+        // fullscreen 5K video stays crisp without saturating the cable.
+        let defaultBitrate = (currentPathIsWired
+                              && configuration.codec == VideoStreamConfiguration.hevcCodec
+                              && quality == .best)
+            ? 50_000_000
+            : configuration.bitrate
         #if DEBUG
         // -bitrate <Mbps>: dev override for the wired-bitrate A/B (#322 step 1).
         let bitrateOverride = UserDefaults.standard.integer(forKey: "bitrate")
-        let bitrate = bitrateOverride > 0 ? bitrateOverride * 1_000_000 : configuration.bitrate
+        let bitrate = bitrateOverride > 0 ? bitrateOverride * 1_000_000 : defaultBitrate
         #else
-        let bitrate = configuration.bitrate
+        let bitrate = defaultBitrate
         #endif
         let created: VideoEncoder
         do {
@@ -3151,6 +3197,16 @@ final class MacSender: NSObject, SCStreamOutput {
                       self.connectionGeneration == deliveryGeneration else { return }
                 guard frame.tileCount > 0 else { return }
                 self.sendFramedOnQueue(frame.data)
+                if self.adaptiveWiredCodecEnabled, self.currentPathIsWired, !frame.isKeyframe {
+                    let now = ProcessInfo.processInfo.systemUptime
+                    self.pipelineLock.lock()
+                    let action = self.wiredCodecAdapterStorage.recordTileFrame(bytes: frame.data.count, now: now)
+                    self.pipelineLock.unlock()
+                    if action == .switchToHEVC {
+                        Log.info("sustained high-motion video (\(frame.data.count / 1024) KB/frame) — switching wired stream to HEVC")
+                        self.scheduleReconfigure()
+                    }
+                }
             }
             switch submission {
             case .submitted:
@@ -3188,6 +3244,17 @@ final class MacSender: NSObject, SCStreamOutput {
             var framed = Data("{\"cap\":\(capturedAtMs),\"snd\":\(sndMs)}".utf8)
             framed.append(frame.data)
             self.sendFramedOnQueue(framed)
+            if self.adaptiveWiredCodecEnabled, self.currentPathIsWired,
+               self.activeStreamConfigurationSnapshot?.codec == VideoStreamConfiguration.hevcCodec {
+                let now = ProcessInfo.processInfo.systemUptime
+                self.pipelineLock.lock()
+                let action = self.wiredCodecAdapterStorage.recordHEVCFrame(bytes: frame.data.count, now: now)
+                self.pipelineLock.unlock()
+                if action == .switchToLZ4Tiles {
+                    Log.info("wired video load settled — switching back from HEVC to LZ4TILES")
+                    self.scheduleReconfigure()
+                }
+            }
         }
         switch submission {
         case .submitted:

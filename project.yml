@@ -165,6 +165,7 @@ targets:
       - Mac/LogPolicies.swift
       - Mac/VideoEncoder.swift
       - Mac/TileEncoder.swift
+      - Mac/WiredCodecAdapter.swift
       - Mac/AudioSender.swift
       - Mac/LocalAudioMuteController.swift
       - Mac/IdleScreensaverController.swift

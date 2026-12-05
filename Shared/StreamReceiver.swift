@@ -94,6 +94,11 @@ final class StreamReceiver: ObservableObject {
     private var cursorListenerReady = false
     private var cursorConnection: NWConnection?
     private var cursorPortAnnounced = false
+    // Dedicated high-priority queue for 120 Hz UDP cursor datagrams so cursor
+    // updates never wait behind 5K video decoding on `queue`.
+    private let cursorQueue = DispatchQueue(label: "receiver.cursor", qos: .userInteractive)
+    private let cursorStateLock = NSLock()
+    private var cursorAckSent = false
     // Newcomer connections still proving themselves against a live session
     // (see the listener). Tracked so stop() and adoption can cancel them —
     // an untracked silent socket would sit parked forever and could even
@@ -586,18 +591,26 @@ final class StreamReceiver: ObservableObject {
             guard let self, self.cursorListener === udp else { conn.cancel(); return }
             // A UDP "connection" is one remote host:port flow. The newest
             // one is the live sender (a rebuilt sender socket gets a fresh
-            // ephemeral port) and starts its sequence over.
-            self.cursorConnection?.cancel()
+            // ephemeral port). Reset `cursorAckSent` per flow so the first
+            // datagram always confirms UDP even when TCP already delivered
+            // the same sequence number first.
+            self.cursorStateLock.lock()
+            let previous = self.cursorConnection
             self.cursorConnection = conn
-            self.lastCursorSeq = 0
+            self.cursorAckSent = false
+            self.cursorStateLock.unlock()
+            previous?.cancel()
             conn.stateUpdateHandler = { [weak self] state in
-                guard let self, self.cursorConnection === conn else { return }
+                guard let self else { return }
                 if case .failed(let error) = state {
-                    Log.info("cursor channel failed: \(error)")
-                    self.cursorConnection = nil
+                    self.cursorStateLock.lock()
+                    let isCurrent = self.cursorConnection === conn
+                    if isCurrent { self.cursorConnection = nil }
+                    self.cursorStateLock.unlock()
+                    if isCurrent { Log.info("cursor channel failed: \(error)") }
                 }
             }
-            conn.start(queue: self.queue)
+            conn.start(queue: self.cursorQueue)
             self.receiveCursorDatagrams(on: conn)
         }
         udp.stateUpdateHandler = { [weak self] state in
@@ -629,8 +642,12 @@ final class StreamReceiver: ObservableObject {
     }
 
     private func stopCursorListener() {
-        cursorConnection?.cancel()
+        cursorStateLock.lock()
+        let oldConn = cursorConnection
         cursorConnection = nil
+        cursorAckSent = false
+        cursorStateLock.unlock()
+        oldConn?.cancel()
         cursorListener?.cancel()
         cursorListener = nil
         cursorListenerReady = false
@@ -639,7 +656,11 @@ final class StreamReceiver: ObservableObject {
 
     private func receiveCursorDatagrams(on conn: NWConnection) {
         conn.receiveMessage { [weak self] data, _, _, error in
-            guard let self, self.cursorConnection === conn else { return }
+            guard let self else { return }
+            self.cursorStateLock.lock()
+            let isCurrent = self.cursorConnection === conn
+            self.cursorStateLock.unlock()
+            guard isCurrent else { return }
             if let error {
                 Log.info("cursor channel receive error: \(error)")
                 return
@@ -649,27 +670,47 @@ final class StreamReceiver: ObservableObject {
         }
     }
 
-    /// One datagram = one cursor JSON plus `s`, a per-flow sequence. UDP can
-    /// reorder, and a stale position after a fresh one reads as jitter, so
-    /// anything at or below the last seen sequence is dropped.
+    /// One datagram = one cursor JSON plus `s`, a per-flow sequence. Runs on
+    /// `cursorQueue` (`.userInteractive`) so 120 Hz cursor updates bypass the
+    /// video decode queue completely. Confirms the UDP channel on the first
+    /// received datagram even if TCP already delivered the same probe sequence.
     private func handleCursorDatagram(_ data: Data) {
         guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               obj["type"] as? String == "cursor",
               let seq = (obj["s"] as? NSNumber)?.uint64Value else { return }
-        // Loss accounting only; the floor itself is enforced in applyCursor,
-        // shared with TCP. Counts run slightly hot during the brief window
-        // where the sender still mirrors to TCP (duplicates read as drops).
-        guard seq > lastCursorSeq else { cursorLostThisWindow += 1; return }
-        if lastCursorSeq == 0 {
-            // First datagram of this flow: tell the sender the channel truly
-            // delivers (UDP .ready proves only a local route — a firewalled
-            // port would otherwise eat the cursor forever, PROTOCOL.md 6.3).
-            Log.info("cursor channel: receiving datagrams")
-            sendControl(["type": "cursorAck"])
-        } else {
-            cursorLostThisWindow += Int(seq - lastCursorSeq - 1)
+        var shouldAck = false
+        var shouldApply = false
+        cursorStateLock.lock()
+        if !cursorAckSent {
+            cursorAckSent = true
+            shouldAck = true
         }
-        applyCursor(obj)
+        if seq > lastCursorSeq {
+            if lastCursorSeq > 0 && seq > lastCursorSeq + 1 {
+                cursorLostThisWindow += Int(seq - lastCursorSeq - 1)
+            }
+            lastCursorSeq = seq
+            cursorUpdatesThisWindow += 1
+            shouldApply = true
+        } else if !shouldAck {
+            cursorLostThisWindow += 1
+        }
+        cursorStateLock.unlock()
+        if shouldAck {
+            Log.info("cursor channel: receiving datagrams")
+            queue.async { [weak self] in
+                self?.sendControl(["type": "cursorAck"])
+            }
+        }
+        if shouldApply {
+            let visible = (obj["v"] as? Int ?? 0) == 1
+            let x = obj["x"] as? Double ?? 0
+            let y = obj["y"] as? Double ?? 0
+            DispatchQueue.main.async {
+                self.cursorState = (x, y, visible)
+                self.onCursor?(x, y, visible)
+            }
+        }
     }
 
     private func startListener() {
@@ -790,10 +831,14 @@ final class StreamReceiver: ObservableObject {
         // in-flight datagram from the previous sender cannot establish a high
         // floor on this fresh session. The listener remains up for the new
         // sender to open its own flow after hello.
-        cursorConnection?.cancel()
+        cursorStateLock.lock()
+        let oldCursorConn = cursorConnection
         cursorConnection = nil
-        resetStreamState()
+        cursorAckSent = false
         lastCursorSeq = 0   // the sender restarts its cursor sequence per session
+        cursorStateLock.unlock()
+        oldCursorConn?.cancel()
+        resetStreamState()
         cursorPortAnnounced = false
         audioPortAnnounced = false
         if audioEnabled {
@@ -1024,14 +1069,19 @@ final class StreamReceiver: ObservableObject {
     /// after (and override) a newer UDP position. Old senders put no `s` on
     /// TCP frames; those apply unconditionally, as before.
     private func applyCursor(_ obj: [String: Any]) {
+        cursorStateLock.lock()
         if let seq = (obj["s"] as? NSNumber)?.uint64Value {
-            guard seq > lastCursorSeq else { return }
+            guard seq > lastCursorSeq else {
+                cursorStateLock.unlock()
+                return
+            }
             lastCursorSeq = seq
         }
+        cursorUpdatesThisWindow += 1
+        cursorStateLock.unlock()
         let visible = (obj["v"] as? Int ?? 0) == 1
         let x = obj["x"] as? Double ?? 0
         let y = obj["y"] as? Double ?? 0
-        cursorUpdatesThisWindow += 1
         DispatchQueue.main.async {
             self.cursorState = (x, y, visible)
             self.onCursor?(x, y, visible)
@@ -1609,8 +1659,14 @@ final class StreamReceiver: ObservableObject {
                 stats.maxFrameMs = frameIntervals.max() ?? 0
             }
             stats.stalls = stallsThisWindow
-            stats.cursorPerSec = Int(Double(cursorUpdatesThisWindow) / elapsed)
-            stats.cursorLost = cursorLostThisWindow
+            cursorStateLock.lock()
+            let curUpdates = cursorUpdatesThisWindow
+            let curLost = cursorLostThisWindow
+            cursorUpdatesThisWindow = 0
+            cursorLostThisWindow = 0
+            cursorStateLock.unlock()
+            stats.cursorPerSec = Int(Double(curUpdates) / elapsed)
+            stats.cursorLost = curLost
             stats.decodeFlushes = decodeFlushes
             stats.e2eP50 = percentile(e2eWindow, 0.5)
             stats.e2eP95 = percentile(e2eWindow, 0.95)
@@ -1634,8 +1690,6 @@ final class StreamReceiver: ObservableObject {
             framesThisWindow = 0
             bytesThisWindow = 0
             stallsThisWindow = 0
-            cursorUpdatesThisWindow = 0
-            cursorLostThisWindow = 0
             fpsWindowStart = now
 
             // Every 5s, report the aggregate to the Mac so its log holds the

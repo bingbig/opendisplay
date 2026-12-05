@@ -813,6 +813,30 @@ level in an adopted session's `hello`:
 * **Receiver to sender**: `{"type":"displayControl","brightness":0.65}` whenever
   brightness changes locally or after applying a remote command.
 
+### 6.12 Dirty-tile LZ4 video codec (`lz4tiles`)
+
+A receiver MAY advertise an additional `videoCaps` entry with `"codec": "lz4tiles"`
+for lossless 4:4:4 `32BGRA` dirty-tile streaming over high-bandwidth wired links
+(Thunderbolt Bridge / Ethernet):
+
+```json
+{ "codec": "lz4tiles", "maxWidth": 5120, "maxHeight": 2880, "maxFrameRate": 60 }
+```
+
+* Senders that do not support `lz4tiles` ignore the entry. Senders SHOULD only
+  select `lz4tiles` on wired paths (never over Wi-Fi) and announce it via
+  `streamConfig` (`"codec": "lz4tiles"`).
+* Each binary frame travels inside the standard 4-byte length-prefixed video
+  channel and begins with a 32-byte big-endian header:
+  * `[0..<4]` ASCII magic `"ODTL"` (`0x4F44544C`)
+  * `[4..<6]` `width` (`uint16`), `[6..<8]` `height` (`uint16`), `[8..<10]` `tileSize` (`uint16`, default 128)
+  * `[10..<12]` `flags` (`uint16`, bit 0 = full keyframe), `[12..<14]` `tileCount` (`uint16`), `[14..<16]` `reserved` (`0`)
+  * `[16..<24]` `captureMs` (`float64` BE), `[24..<32]` `sendMs` (`float64` BE)
+* Followed by `tileCount` tile records: `tx` (`uint16`), `ty` (`uint16`),
+  `codec` (`uint8`: `0` = raw BGRA, `1` = `LZ4_RAW`), `reserved` (`uint8` = 0),
+  `payloadLen` (`uint32` BE), and `payloadLen` payload bytes decoding to
+  tightly-packed `tileW * tileH * 4` BGRA pixels.
+
 ## 7. Coordinate spaces and units
 
 The most common third-party bug is a unit mismatch, so here is every space
@@ -1018,3 +1042,4 @@ This file is versioned by git; the authoritative change log is
 | 2026-09-30 | Additive: `hello.power` and `power`, direct cable only (section 6.6) |
 | 2026-10-01 | Additive: `hello.panel`, the sender decides the desktop (section 6.7); limits are in the current orientation (6.5); `pixelsWide/High/scale` deprecated |
 | 2026-12-02 | Additive: `hello.audioPort` / `hello.audioToken` and the TCP system-audio side channel (section 6.8) |
+| 2026-12-05 | Additive: `lz4tiles` wired 4:4:4 dirty-tile LZ4 video codec (section 6.12) |

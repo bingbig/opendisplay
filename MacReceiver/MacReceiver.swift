@@ -58,6 +58,8 @@ final class ReceiverController: ObservableObject {
     private var displayBrightnessController: DisplayBrightnessController?
     private var screenObserver: NSObjectProtocol?
     private var screenSleepObservers: [NSObjectProtocol] = []
+    private var lockObservers: [NSObjectProtocol] = []
+    private var sleepGate = ReceiverSleepGate()
     private let fullscreenPreference = FullscreenPreference()
     private let launchAtLoginController = LaunchAtLoginController()
     private var windowObservers: [NSObjectProtocol] = []
@@ -88,7 +90,12 @@ final class ReceiverController: ObservableObject {
                                       hevcCapability: Self.hevcLimit.map {
                                           VideoCapability(codec: "hevc", maxWidth: $0.width,
                                                           maxHeight: $0.height, maxFrameRate: 60)
-                                      })
+                                      },
+                                      tileCapability: VideoCapability(
+                                          codec: TileWire.codecName,
+                                          maxWidth: Self.tileLimit.width,
+                                          maxHeight: Self.tileLimit.height,
+                                          maxFrameRate: 60))
         let saved = UserDefaults.standard.string(forKey: "receiverName")
         receiver.serviceName = (saved?.isEmpty == false) ? saved! : fallbackName
         announcePanel(to: receiver)
@@ -145,22 +152,68 @@ final class ReceiverController: ObservableObject {
             }
             .store(in: &cancellables)
 
-        // The receiving Mac's own panel went dark (idle sleep, lid) — nobody
-        // can see the stream, so tell the sender exactly like a locked
-        // iPhone does; it drops its display and arms a reconnect. On wake
-        // the listener comes back and the sender redials.
+        // The receiving Mac locked, its display went dark, or the machine is
+        // going to sleep — nobody can see the stream, so tell the sender
+        // immediately (before the display or Thunderbolt link drops) and stay
+        // dormant until the screen is actually unlocked and awake.
+        sleepGate = ReceiverSleepGate()
         let workspace = NSWorkspace.shared.notificationCenter
         screenSleepObservers = [
             workspace.addObserver(forName: NSWorkspace.screensDidSleepNotification,
                                   object: nil, queue: .main) { [weak self] _ in
                 Task { @MainActor in
-                    Log.info("screens slept — announcing sleeping to the sender")
-                    self?.receiver?.enterSleep()
+                    guard let self else { return }
+                    self.applySleepAction(self.sleepGate.handleScreensDidSleep(),
+                                          reason: "screens slept")
                 }
             },
             workspace.addObserver(forName: NSWorkspace.screensDidWakeNotification,
                                   object: nil, queue: .main) { [weak self] _ in
-                Task { @MainActor in self?.receiver?.ensureListening() }
+                Task { @MainActor in
+                    guard let self else { return }
+                    let locked = Self.isSystemScreenLocked()
+                    self.applySleepAction(self.sleepGate.handleScreensDidWake(isSystemScreenLocked: locked),
+                                          reason: locked ? "screens woke while locked" : "screens woke")
+                }
+            },
+            workspace.addObserver(forName: NSWorkspace.willSleepNotification,
+                                  object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor in
+                    guard let self else { return }
+                    self.applySleepAction(self.sleepGate.handleSystemWillSleep(),
+                                          reason: "system will sleep")
+                }
+            },
+            workspace.addObserver(forName: NSWorkspace.didWakeNotification,
+                                  object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor in
+                    guard let self else { return }
+                    let locked = Self.isSystemScreenLocked()
+                    let displayAsleep = CGDisplayIsAsleep(CGMainDisplayID()) != 0
+                    self.applySleepAction(
+                        self.sleepGate.handleSystemDidWake(isSystemScreenLocked: locked,
+                                                           displayAsleepNow: displayAsleep),
+                        reason: locked ? "system woke while locked" : "system woke")
+                }
+            },
+        ]
+        let dnc = DistributedNotificationCenter.default()
+        lockObservers = [
+            dnc.addObserver(forName: NSNotification.Name("com.apple.screenIsLocked"),
+                            object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor in
+                    guard let self else { return }
+                    self.applySleepAction(self.sleepGate.handleScreenLocked(),
+                                          reason: "screen locked")
+                }
+            },
+            dnc.addObserver(forName: NSNotification.Name("com.apple.screenIsUnlocked"),
+                            object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor in
+                    guard let self else { return }
+                    self.applySleepAction(self.sleepGate.handleScreenUnlocked(),
+                                          reason: "screen unlocked")
+                }
             },
         ]
 
@@ -191,6 +244,10 @@ final class ReceiverController: ObservableObject {
         let workspace = NSWorkspace.shared.notificationCenter
         screenSleepObservers.forEach { workspace.removeObserver($0) }
         screenSleepObservers = []
+        let dnc = DistributedNotificationCenter.default()
+        lockObservers.forEach { dnc.removeObserver($0) }
+        lockObservers = []
+        sleepGate = ReceiverSleepGate()
         receiver.stop(completion: completion)
         self.receiver = nil
         systemAudioController?.stop()
@@ -202,6 +259,24 @@ final class ReceiverController: ObservableObject {
         closeWindow()
         updateSleepAssertion(false)
         Log.info("receiver mode stopped")
+    }
+
+    private func applySleepAction(_ action: ReceiverSleepGate.Action?, reason: String) {
+        switch action {
+        case .enterSleep:
+            Log.info("\(reason) — announcing sleeping to the sender")
+            receiver?.enterSleep()
+        case .ensureListening:
+            Log.info("\(reason) — resuming receiver listener")
+            receiver?.ensureListening()
+        case nil:
+            break
+        }
+    }
+
+    private static func isSystemScreenLocked() -> Bool {
+        guard let info = CGSessionCopyCurrentDictionary() as? [String: Any] else { return false }
+        return info["CGSSessionScreenIsLocked"] as? Bool ?? false
     }
 
     /// The sender asked this Mac to power off (PROTOCOL.md 6.6). Say
@@ -284,12 +359,16 @@ final class ReceiverController: ObservableObject {
             portrait ? PanelSize(width: size.height, height: size.width) : size
         }
         let h264 = oriented(Self.h264Limit)
+        let tile = oriented(Self.tileLimit)
         let limitsChanged = receiver.setDecodeLimits(
             maxEncodeWide: h264.width, maxEncodeHigh: h264.height,
             hevc: Self.hevcLimit.map(oriented).map {
                 VideoCapability(codec: "hevc", maxWidth: $0.width, maxHeight: $0.height,
                                 maxFrameRate: 60)
-            })
+            },
+            tile: VideoCapability(codec: TileWire.codecName,
+                                  maxWidth: tile.width, maxHeight: tile.height,
+                                  maxFrameRate: 60))
         receiver.setPanel(pixelsWide: Int(screen.frame.width * legacyScale),
                           pixelsHigh: Int(height * legacyScale),
                           scale: Double(legacyScale),
@@ -298,6 +377,7 @@ final class ReceiverController: ObservableObject {
 
     /// Landscape decode limits; see `start`.
     private static let h264Limit = PanelSize(width: 4096, height: 2304)
+    private static let tileLimit = PanelSize(width: 5120, height: 2880)
     private static let hevcLimit: PanelSize? = VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC)
         ? PanelSize(width: 5120, height: 2880) : nil
 

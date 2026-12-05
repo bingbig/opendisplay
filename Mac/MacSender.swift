@@ -83,6 +83,10 @@ final class MacSender: NSObject, SCStreamOutput {
     // It may be read with `pipelineLock` held, never the other way around.
     private let encoderReference = VideoEncoder.Reference()
     private var encoder: VideoEncoder? { encoderReference.current }
+    private let tileEncoderReference = TileEncoder.Reference()
+    private var tileEncoder: TileEncoder? { tileEncoderReference.current }
+    private let lz4TilesEnabled = UserDefaults.standard.object(forKey: "lz4tiles") == nil
+        || UserDefaults.standard.bool(forKey: "lz4tiles")
     private var connection: NWConnection?
     private var virtualDisplay: VirtualDisplay? {
         didSet {
@@ -136,8 +140,9 @@ final class MacSender: NSObject, SCStreamOutput {
     // chosen per stream. A frame stays in flight until `queue` has handed it
     // to the socket.
     private var encoderIsBusy: Bool {
-        guard let encoder else { return false }
-        return encoder.inFlight >= encoder.maxInFlight
+        if let encoder, encoder.inFlight >= encoder.maxInFlight { return true }
+        if let tileEncoder, tileEncoder.inFlight >= tileEncoder.maxInFlight { return true }
+        return false
     }
     /// The limit the next encoder is created with.
     private var maxPendingEncodes: Int {
@@ -174,10 +179,11 @@ final class MacSender: NSObject, SCStreamOutput {
     // hello offers HEVC, an HEVC stream is neither announced nor sent to it.
     private var helloSeenOnConnection = false
     private var peerAcceptsActiveCodec: Bool {
-        guard activeStreamConfigurationSnapshot?.codec == VideoStreamConfiguration.hevcCodec
+        guard let codec = activeStreamConfigurationSnapshot?.codec,
+              codec != VideoStreamConfiguration.h264Codec
         else { return true }
         return helloSeenOnConnection && lastHello?.videoCaps?.contains(where: {
-            $0.codec.lowercased() == VideoStreamConfiguration.hevcCodec }) == true
+            $0.codec.lowercased() == codec }) == true
     }
     private var stopped = false
     // The liveness monitors are self-rescheduling chains guarded only by
@@ -278,6 +284,11 @@ final class MacSender: NSObject, SCStreamOutput {
     // is already as good as a probe could find — re-probing there would
     // migrate in a circle.
     private var currentPathUsesWiFi = false
+    private var currentPathIsWiredStorage = false
+    private var currentPathIsWired: Bool {
+        get { pipelineLock.lock(); defer { pipelineLock.unlock() }; return currentPathIsWiredStorage }
+        set { pipelineLock.lock(); currentPathIsWiredStorage = newValue; pipelineLock.unlock() }
+    }
     // Set while the live session rides the direct cable link (USB-C /
     // Thunderbolt host-to-host to a Mac receiver, link-local addressed).
     // Losing that link is treated as intent — see linkDied(). A merely-
@@ -642,7 +653,8 @@ final class MacSender: NSObject, SCStreamOutput {
     private func preferredCodec(for info: PhoneInfo, source: PixelSize) -> String {
         let codec = VideoStreamConfiguration.preferredCodec(
             receiverCapabilities: info.videoCaps,
-            senderEncodesHEVC: Self.hardwareHEVCEncoder && !hevcEncoderFailed)
+            senderEncodesHEVC: Self.hardwareHEVCEncoder && !hevcEncoderFailed,
+            preferLZ4Tiles: lz4TilesEnabled && currentPathIsWired)
         guard codec == VideoStreamConfiguration.hevcCodec else { return codec }
         guard let best = try? VideoStreamConfiguration.make(
             source: source, quality: .best, codec: codec,
@@ -1368,9 +1380,10 @@ final class MacSender: NSObject, SCStreamOutput {
         // exactly 1/60 makes SCK's rate limiter skip frames that arrive a
         // hair early (beat frequency) — measured ~51fps instead of 60.
         config.minimumFrameInterval = CMTime(value: 1, timescale: 120)
-        // 420v matches the encoder's native input — skips a BGRA→YUV conversion
-        // inside VideoToolbox. (`-pixfmt bgra` reverts for A/B testing.)
-        config.pixelFormat = UserDefaults.standard.string(forKey: "pixfmt") == "bgra"
+        // 420v matches the hardware video encoder's native input; `lz4tiles`
+        // captures 4:4:4 32BGRA directly so colored text stays pixel-sharp.
+        config.pixelFormat = (selected.codec == VideoStreamConfiguration.lz4TilesCodec
+                              || UserDefaults.standard.string(forKey: "pixfmt") == "bgra")
             ? kCVPixelFormatType_32BGRA
             : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
         // One buffer is held permanently (keyframe replay) and one sits in
@@ -1389,22 +1402,35 @@ final class MacSender: NSObject, SCStreamOutput {
         guard !stopped else { throw CancellationError() }
         invalidateCapturePipeline(discardingLastFrame: true)
         let generation = captureGenerationNow
-        let ownEncoder: VideoEncoder
-        do {
-            ownEncoder = try setupEncoder(selected)
-        } catch where selected.codec == VideoStreamConfiguration.hevcCodec {
-            // Never strand a session on HEVC: fall back to H.264 now, and
-            // resize the canvas for H.264 (scheduleCanvasRebuild).
-            Log.info("HEVC encoder failed (\(error.localizedDescription)); falling back to H.264")
-            hevcEncoderFailed = true
-            if mode == .extend { scheduleCanvasRebuild() }
-            selected = try select(VideoStreamConfiguration.h264Codec)
-            pixelsWide = selected.encodedSize.width
-            pixelsHigh = selected.encodedSize.height
-            config.width = pixelsWide
-            config.height = pixelsHigh
-            Log.info("stream selected: H264 \(pixelsWide)x\(pixelsHigh) @\(selected.framesPerSecond)fps from \(sourceDescription) quality=\(quality.rawValue)")
-            ownEncoder = try setupEncoder(selected)
+        let ownEncoder: VideoEncoder?
+        let ownTileEncoder: TileEncoder?
+        if selected.codec == VideoStreamConfiguration.lz4TilesCodec {
+            invalidateEncoder()
+            let created = TileEncoder(configuration: selected,
+                                      maxInFlight: maxPendingEncodes,
+                                      outputQueue: queue)
+            tileEncoderReference.replace(with: created)
+            ownEncoder = nil
+            ownTileEncoder = created
+            Log.info("tile encoder ready: \(pixelsWide)x\(pixelsHigh) LZ4TILES @\(selected.framesPerSecond)fps tileSize=\(created.tileSize) quality=\(quality.rawValue)")
+        } else {
+            ownTileEncoder = nil
+            do {
+                ownEncoder = try setupEncoder(selected)
+            } catch where selected.codec == VideoStreamConfiguration.hevcCodec {
+                // Never strand a session on HEVC: fall back to H.264 now, and
+                // resize the canvas for H.264 (scheduleCanvasRebuild).
+                Log.info("HEVC encoder failed (\(error.localizedDescription)); falling back to H.264")
+                hevcEncoderFailed = true
+                if mode == .extend { scheduleCanvasRebuild() }
+                selected = try select(VideoStreamConfiguration.h264Codec)
+                pixelsWide = selected.encodedSize.width
+                pixelsHigh = selected.encodedSize.height
+                config.width = pixelsWide
+                config.height = pixelsHigh
+                Log.info("stream selected: H264 \(pixelsWide)x\(pixelsHigh) @\(selected.framesPerSecond)fps from \(sourceDescription) quality=\(quality.rawValue)")
+                ownEncoder = try setupEncoder(selected)
+            }
         }
         let chosen = selected
         setActiveStreamConfiguration(chosen)
@@ -1431,7 +1457,8 @@ final class MacSender: NSObject, SCStreamOutput {
                 self.stream = nil
                 self.activeStreamCapturesAudio = false
             }
-            encoderReference.invalidate(ifCurrent: ownEncoder)
+            if let ownEncoder { encoderReference.invalidate(ifCurrent: ownEncoder) }
+            if let ownTileEncoder { tileEncoderReference.invalidate(ifCurrent: ownTileEncoder) }
             throw error
         }
         do {
@@ -1441,7 +1468,12 @@ final class MacSender: NSObject, SCStreamOutput {
             try? await stream.stopCapture()
             if self.stream === stream {
                 self.stream = nil
-                discardPipeline(ofCancelledStartWith: ownEncoder)
+                if let ownEncoder {
+                    discardPipeline(ofCancelledStartWith: ownEncoder)
+                } else {
+                    invalidateCapturePipeline(discardingLastFrame: true)
+                    if let ownTileEncoder { tileEncoderReference.invalidate(ifCurrent: ownTileEncoder) }
+                }
             }
             throw error
         }
@@ -1536,6 +1568,7 @@ final class MacSender: NSObject, SCStreamOutput {
             self.stopUpgradeProbing()
             self.pendingSends = 0
             self.encoder?.forgetInFlight()
+            self.tileEncoder?.forgetInFlight()
             self.connect()
         }
     }
@@ -1610,6 +1643,22 @@ final class MacSender: NSObject, SCStreamOutput {
             guard let self, !self.stopped, self.everConnected,
                   !self.connectionReady else { return }
             self.reportGone("service withdrawn and connection down — receiver app is gone, ending session")
+        }
+    }
+
+    /// The receiver's Bonjour service reappeared while we are waiting for it
+    /// to wake: redial right away instead of sitting out the current 5s
+    /// `.preparing` deadline.
+    func peerServiceAppeared() {
+        queue.async { [weak self] in
+            guard let self, !self.stopped, self.awaitingWake,
+                  !self.everConnected, !self.connectionReady else { return }
+            self.dialGeneration += 1
+            self.connection?.stateUpdateHandler = nil
+            self.connection?.viabilityUpdateHandler = nil
+            self.connection?.cancel()
+            self.connection = nil
+            self.connect()
         }
     }
 
@@ -1840,7 +1889,9 @@ final class MacSender: NSObject, SCStreamOutput {
         if let path = conn.currentPath {
             let wired = !path.usesInterfaceType(.wifi) && !path.usesInterfaceType(.loopback)
                 && !path.usesInterfaceType(.cellular)
+            let wasWired = currentPathIsWired
             currentPathUsesWiFi = path.usesInterfaceType(.wifi)
+            currentPathIsWired = wired
             let names = path.availableInterfaces.map(\.name).joined(separator: ",")
             Log.info("connection path to \(endpointName): \(names) wired=\(wired) direct=\(currentPathDirectLink)")
             // A Bonjour dial that lands on loopback went to a proxy on this
@@ -1852,6 +1903,13 @@ final class MacSender: NSObject, SCStreamOutput {
                     + "which usually can't reach the device; bypass the local network in the proxy app")
             }
             Task { @MainActor in self.onTransportPath?(wired) }
+            if wasWired != wired, stream != nil, let info = lastHello {
+                let wanted = preferredCodec(for: info, source: info.facts.pixels)
+                if activeStreamConfigurationSnapshot?.codec != wanted {
+                    Log.info("transport path changed (wired=\(wired)) — switching stream codec to \(wanted.uppercased())")
+                    scheduleReconfigure()
+                }
+            }
         }
         // -forceUpgradeProbe YES: dev knob — loopback runs never look like
         // WiFi, so this is the only way to exercise probe+migrate on one Mac.
@@ -2265,6 +2323,7 @@ final class MacSender: NSObject, SCStreamOutput {
         audioSender.resetConnection()
         pendingSends = 0
         encoder?.forgetInFlight()
+        tileEncoder?.forgetInFlight()
         queue.asyncAfter(deadline: .now() + 1.0) { [weak self] in
             // Generation-guarded so a switchTransport (or another reconnect)
             // that landed in this 1s window supersedes this dial instead of
@@ -2616,6 +2675,7 @@ final class MacSender: NSObject, SCStreamOutput {
             conn.receive(minimumIncompleteLength: len, maximumLength: len) { [weak self] payload, _, _, error in
                 guard let self, error == nil, let payload, payload.count == len else { return }
                 self.handleControl(payload)
+                guard self.connection === conn, !self.stopped, !self.goneReported else { return }
                 self.receiveControl(on: conn)
             }
         }
@@ -2757,15 +2817,29 @@ final class MacSender: NSObject, SCStreamOutput {
             Log.info("phone requested keyframe")
             needsKeyframe = true
         case WireMessage.sleeping:
-            // The device locked and is about to close on us. Hand the
-            // session to the controller right away: it tears the virtual
-            // display down (returning the cursor to a visible screen) and
-            // starts a wake-waiting replacement session.
+            // The device locked and is about to close on us. Mark the session
+            // terminal on `queue` immediately so the peer's TCP close right
+            // behind this message cannot fire linkDied/onDisconnected on a
+            // direct cable and race the wake-waiting replacement session.
+            guard !goneReported, !stopped else { return }
+            goneReported = true
+            connectionReady = false
+            connection?.stateUpdateHandler = nil
+            connection?.viabilityUpdateHandler = nil
+            connection?.cancel()
+            connection = nil
             Log.info("receiver went to sleep — ending session, reconnect armed for wake")
             Task { @MainActor in self.onPeerSleeping?() }
         case WireMessage.closing:
             // The app on the device is quitting for real — end the session
             // without the silence grace and without waiting for a wake.
+            guard !goneReported, !stopped else { return }
+            goneReported = true
+            connectionReady = false
+            connection?.stateUpdateHandler = nil
+            connection?.viabilityUpdateHandler = nil
+            connection?.cancel()
+            connection = nil
             Log.info("receiver app closed — ending session")
             Task { @MainActor in self.onPeerClosed?() }
         case WireMessage.audioControl:
@@ -2815,6 +2889,7 @@ final class MacSender: NSObject, SCStreamOutput {
     /// (#474). The stream has none until the next `setupEncoder`.
     private func invalidateEncoder() {
         encoderReference.replace(with: nil)
+        tileEncoderReference.replace(with: nil)
     }
 
     private func setupEncoder(_ configuration: VideoStreamConfiguration) throws -> VideoEncoder {
@@ -3061,7 +3136,34 @@ final class MacSender: NSObject, SCStreamOutput {
     }
 
     private func encode(_ pixelBuffer: CVPixelBuffer, pts: CMTime, generation: UInt64) {
-        guard generation == captureGenerationNow, let encoder else { return }
+        guard generation == captureGenerationNow else { return }
+        if let tileEncoder {
+            guard shouldSubmitFrame(at: CMTimeGetSeconds(pts)) else {
+                scheduleDropReplayTimer()
+                return
+            }
+            let deliveryGeneration = connectionGeneration
+            let forceKeyframe = needsKeyframe
+            if forceKeyframe { needsKeyframe = false }
+            let submission = tileEncoder.encode(pixelBuffer, forceKeyframe: forceKeyframe) { [weak self] frame in
+                guard let self,
+                      self.captureGenerationNow == generation,
+                      self.connectionGeneration == deliveryGeneration else { return }
+                guard frame.tileCount > 0 else { return }
+                self.sendFramedOnQueue(frame.data)
+            }
+            switch submission {
+            case .submitted:
+                cancelDropReplayTimer()
+            case .busy:
+                if forceKeyframe { needsKeyframe = true }
+                scheduleDropReplayTimer()
+            case .invalidated:
+                if forceKeyframe { needsKeyframe = true }
+            }
+            return
+        }
+        guard let encoder else { return }
         guard shouldSubmitFrame(at: CMTimeGetSeconds(pts)) else {
             // Preserve the latest changed frame if capture goes idle before the
             // next admission slot; the existing replay path sends it later.
@@ -3413,6 +3515,22 @@ extension MacSender {
     /// On `queue`.
     var captureRecoveryArmedForTesting: Bool {
         captureRecoveryWork != nil
+    }
+
+    /// On `queue`.
+    func handleControlForTesting(_ payload: Data) {
+        handleControl(payload)
+    }
+
+    /// On `queue`.
+    func simulateDirectLinkDiedForTesting(_ detail: String) {
+        currentPathDirectLink = true
+        linkDied(detail)
+    }
+
+    /// On `queue`.
+    var dialGenerationForTesting: Int {
+        dialGeneration
     }
 }
 #endif

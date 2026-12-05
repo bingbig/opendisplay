@@ -378,6 +378,7 @@ final class SenderController: ObservableObject {
     // after the launch window. Transition-based, so a record that stays on
     // the cable connects once, not on every browse update.
     private var onDirectCable: Set<String> = []
+    private var seenWiFiServices: Set<String> = []
     // Service names the user disconnected while cabled. The record can
     // vanish and return without a replug (the receiver's display sleeps and
     // wakes, it restarts), and a cable-only receiver's unplug looks the
@@ -434,6 +435,7 @@ final class SenderController: ObservableObject {
                 guard let self else { return }
                 self.discovered = Array(results)
                 self.logDiscoveredReceivers()
+                self.wakeSessionsWhoseServiceAppeared()
                 self.endSessionsWhoseServiceVanished()
                 self.autoConnect()
                 self.connectNewlyCabled()
@@ -685,6 +687,23 @@ final class SenderController: ObservableObject {
         }
     }
 
+    /// A receiver that previously announced `sleeping` reappeared on Bonjour:
+    /// nudge its wake-waiting session to redial immediately instead of waiting
+    /// for the current 5s `.preparing` deadline. Transition-based so back-to-back
+    /// TXT updates don't cancel a fresh handshake that is already in flight.
+    private func wakeSessionsWhoseServiceAppeared() {
+        let nowSeen = Set(discovered.compactMap(serviceName(of:)))
+        let appeared = nowSeen.subtracting(seenWiFiServices)
+        seenWiFiServices = nowSeen
+        guard !appeared.isEmpty else { return }
+        for session in sessions where !session.onUSB {
+            guard let result = wifiService(for: session),
+                  let name = serviceName(of: result),
+                  appeared.contains(name) else { continue }
+            session.sender.peerServiceAppeared()
+        }
+    }
+
     /// A quit receiver app loses its Bonjour advertisement within ~1s, far
     /// faster than WiFi dial timeouts can notice (dials to a withdrawn
     /// service stall rather than getting refused). Report the withdrawal to
@@ -889,7 +908,8 @@ final class SenderController: ObservableObject {
             // Device unplugged / left the network and stayed gone: end this
             // session fully (virtual display + capture + indicator). No
             // transport fallback — reconnecting is the user's call.
-            guard let self, let session else { return }
+            guard let self, let session,
+                  self.sessions.contains(where: { $0 === session }) else { return }
             Log.info("device disconnected — session \(session.id) stopped")
             self.end(session)
         }
@@ -899,7 +919,8 @@ final class SenderController: ObservableObject {
             // the session (which frees the cursor from the now-invisible
             // display) is paired with a replacement session that dials
             // patiently until the device wakes and accepts again.
-            guard let self, let session else { return }
+            guard let self, let session,
+                  self.sessions.contains(where: { $0 === session }) else { return }
             let target = session.target
             Log.info("session \(session.id) asleep — display down, waiting for wake")
             self.end(session)
@@ -909,7 +930,8 @@ final class SenderController: ObservableObject {
             // The user stopped the capture in the system UI — same intent as
             // the in-app Disconnect, so it also opts the device out of
             // auto-connect (or the next browse event would resurrect it).
-            guard let self, let session else { return }
+            guard let self, let session,
+                  self.sessions.contains(where: { $0 === session }) else { return }
             Log.info("session \(session.id) capture stopped via the system UI — honoring as disconnect")
             self.disconnect(session)
         }
@@ -943,7 +965,8 @@ final class SenderController: ObservableObject {
             // The receiver app quit — a deliberate goodbye, so no reconnect
             // waits around. Reopening the app is a fresh start handled by
             // the normal discovery/auto-connect paths.
-            guard let self, let session else { return }
+            guard let self, let session,
+                  self.sessions.contains(where: { $0 === session }) else { return }
             Log.info("session \(session.id) closed by the receiver — ending")
             if session.onUSB, let udid = session.usbUDID, AOA.serial(fromUDID: udid) != nil {
                 self.receiverClosedOnCable.insert(udid)
@@ -999,9 +1022,15 @@ final class SenderController: ObservableObject {
     }
 
     private func end(_ session: DeviceSession) {
-        LocalAudioMuteController.shared.removeSession(sessionID: session.id)
         session.sender.stop()
-        sessions.removeAll { $0.id == session.id }
+        // Match by object identity, not session.id: a stale callback from a
+        // retiring session (e.g. direct-cable disconnect racing onPeerSleeping)
+        // must never remove the replacement session that shares the same id.
+        guard let index = sessions.firstIndex(where: { $0 === session }) else { return }
+        sessions.remove(at: index)
+        if !sessions.contains(where: { $0.id == session.id }) {
+            LocalAudioMuteController.shared.removeSession(sessionID: session.id)
+        }
     }
 
     /// Mode/quality apply per-pipeline at construction — rebuild every session.

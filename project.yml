@@ -164,6 +164,7 @@ targets:
       - Mac/Log.swift
       - Mac/LogPolicies.swift
       - Mac/VideoEncoder.swift
+      - Mac/TileEncoder.swift
       - Mac/AudioSender.swift
       - Mac/LocalAudioMuteController.swift
       - Mac/IdleScreensaverController.swift
@@ -182,8 +183,11 @@ targets:
       - Shared/DirectCable.swift
       - Shared/IdleFrameDumper.swift
       - Shared/StreamReceiver.swift
+      - Shared/TileCodec.swift
+      - Shared/TileDecoder.swift
       - Shared/LogSnapshot.swift
       - MacReceiver/FullscreenPreference.swift
+      - MacReceiver/ReceiverSleepGate.swift
       - MacReceiver/SystemAudioController.swift
       - MacReceiver/DisplayBrightnessController.swift
       - MacReceiver/LaunchAtLoginController.swift

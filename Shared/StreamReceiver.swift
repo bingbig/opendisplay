@@ -261,6 +261,8 @@ final class StreamReceiver: ObservableObject {
     /// In the current orientation (PROTOCOL.md 6.5): a rotating receiver
     /// swaps them through `setDecodeLimits`.
     private var hevcCapability: VideoCapability?
+    private var tileCapability: VideoCapability?
+    private let tileDecoder = TileDecoder()
     private var maxEncodeWide: Int?
     private var maxEncodeHigh: Int?
     /// Decoder throughput ceiling advertised in `hello.videoCaps`
@@ -340,12 +342,15 @@ final class StreamReceiver: ObservableObject {
     /// hello. Returns whether anything changed.
     @discardableResult
     func setDecodeLimits(maxEncodeWide wide: Int?, maxEncodeHigh high: Int?,
-                         hevc: VideoCapability?) -> Bool {
-        guard wide != maxEncodeWide || high != maxEncodeHigh || hevc != hevcCapability
+                         hevc: VideoCapability?,
+                         tile: VideoCapability? = nil) -> Bool {
+        guard wide != maxEncodeWide || high != maxEncodeHigh
+            || hevc != hevcCapability || tile != tileCapability
         else { return false }
         maxEncodeWide = wide
         maxEncodeHigh = high
         hevcCapability = hevc
+        tileCapability = tile
         return true
     }
 
@@ -369,9 +374,11 @@ final class StreamReceiver: ObservableObject {
     init(displayLayer: AVSampleBufferDisplayLayer, deviceKind: String,
          fallbackServiceName: String,
          maxEncodeWide: Int? = nil, maxEncodeHigh: Int? = nil,
-         hevcCapability: VideoCapability? = nil) {
+         hevcCapability: VideoCapability? = nil,
+         tileCapability: VideoCapability? = nil) {
         self.displayLayer = displayLayer
         self.hevcCapability = hevcCapability
+        self.tileCapability = tileCapability
         self.deviceKind = deviceKind
         self.fallbackServiceName = fallbackServiceName
         self.maxEncodeWide = maxEncodeWide
@@ -420,6 +427,7 @@ final class StreamReceiver: ObservableObject {
     func start(port: UInt16 = 9000) {
         self.port = port
         queue.async {
+            self.sleepGeneration &+= 1
             self.startListener()
             self.armLivenessTimers()
         }
@@ -447,11 +455,17 @@ final class StreamReceiver: ObservableObject {
     /// or enterSleep deliberately took it down on lock).
     func ensureListening() {
         queue.async {
+            self.sleepGeneration &+= 1
             guard !self.listenerHealthy else { return }
             Log.info("listener not healthy — restarting")
             self.restartListener()
         }
     }
+
+    // Incremented on every sleep/wake transition on `queue` so a delayed
+    // goodbye completion from enterSleep() cannot tear down a listener or
+    // connection created after an immediate wake.
+    private var sleepGeneration: UInt64 = 0
 
     // Set while the app lingers in the background with the session alive
     // (brief app switch): decoding is pointless and hardware decode sessions
@@ -498,23 +512,38 @@ final class StreamReceiver: ObservableObject {
     private func closeSession(announcing type: String, status: String,
                               completion: (() -> Void)?) {
         queue.async {
+            self.sleepGeneration &+= 1
+            let gen = self.sleepGeneration
+            // Stop accepting new connections right away so an immediate wake
+            // observes listenerHealthy == false and restarts cleanly.
+            self.listener?.cancel()
+            self.listener = nil
+            self.listenerHealthy = false
+            self.stopCursorListener()
+            self.audioPortAnnounced = false
+            self.audioChannel.stop()
+
+            let oldConn = self.connection
             var finished = false
             let finish = { [weak self] in
                 guard let self, !finished else { return }
                 finished = true
+                if self.sleepGeneration != gen {
+                    oldConn?.cancel()
+                    if let oldConn, self.connection === oldConn {
+                        self.connection = nil
+                        self.setConnected(false)
+                    }
+                    completion?()
+                    return
+                }
                 self.connection?.cancel()
                 self.connection = nil
-                self.listener?.cancel()
-                self.listener = nil
-                self.listenerHealthy = false
-                self.stopCursorListener()
-                self.audioPortAnnounced = false
-                self.audioChannel.stop()
                 self.setConnected(false)
                 self.setStatus(status)
                 completion?()
             }
-            guard let conn = self.connection, conn.state == .ready else {
+            guard let conn = oldConn, conn.state == .ready else {
                 Log.info("closing session (\(type)) — no live connection")
                 finish()
                 return
@@ -644,6 +673,7 @@ final class StreamReceiver: ObservableObject {
     }
 
     private func startListener() {
+        let newListener: NWListener
         do {
             // noDelay matters most in THIS direction: touch events are tiny
             // packets, and Nagle would hold each one until the previous is
@@ -653,16 +683,17 @@ final class StreamReceiver: ObservableObject {
             let params = NWParameters(tls: nil, tcp: tcp)
             params.allowLocalEndpointReuse = true
             params.serviceClass = .interactiveVideo
-            listener = try NWListener(using: params, on: NWEndpoint.Port(rawValue: port)!)
+            newListener = try NWListener(using: params, on: NWEndpoint.Port(rawValue: port)!)
+            listener = newListener
         } catch {
             setStatus("Listener failed: \(error.localizedDescription)")
             return
         }
         // Advertise on the local network so the Mac can discover us for WiFi
         // mode (USB/usbmux connects straight to the port and ignores this).
-        listener?.service = advertisedService
-        listener?.newConnectionHandler = { [weak self] conn in
-            guard let self else { return }
+        newListener.service = advertisedService
+        newListener.newConnectionHandler = { [weak self] conn in
+            guard let self, self.listener === newListener else { conn.cancel(); return }
             Log.info("new connection from \(String(describing: conn.endpoint))")
             // usbmux-forwarded (cable) connections arrive from loopback;
             // anything else came over the network.
@@ -716,8 +747,8 @@ final class StreamReceiver: ObservableObject {
                 self.adopt(conn)
             }
         }
-        listener?.stateUpdateHandler = { [weak self] state in
-            guard let self else { return }
+        newListener.stateUpdateHandler = { [weak self] state in
+            guard let self, self.listener === newListener else { return }
             switch state {
             case .ready:
                 self.listenerHealthy = true
@@ -726,13 +757,16 @@ final class StreamReceiver: ObservableObject {
                 Log.info("listener failed: \(error) — restarting in 1s")
                 self.listenerHealthy = false
                 self.setStatus("Listener failed — restarting…")
-                self.queue.asyncAfter(deadline: .now() + 1) { self.restartListener() }
+                self.queue.asyncAfter(deadline: .now() + 1) { [weak self] in
+                    guard let self, self.listener === newListener else { return }
+                    self.restartListener()
+                }
             case .cancelled:
                 self.listenerHealthy = false
             default: break
             }
         }
-        listener?.start(queue: queue)
+        newListener.start(queue: queue)
         startCursorListener()
         if audioEnabled {
             audioChannel.start(preferredPort: audioPort, on: queue)
@@ -920,7 +954,9 @@ final class StreamReceiver: ObservableObject {
             // H.264 remains implicit for old senders. New senders announce the
             // codec before the first binary frame.
             let codec = (obj["codec"] as? String)?.lowercased() ?? "h264"
-            guard codec == "h264" || (codec == "hevc" && hevcCapability != nil) else {
+            guard codec == "h264"
+                || (codec == "hevc" && hevcCapability != nil)
+                || (codec == TileWire.codecName && tileCapability != nil) else {
                 Log.info("unsupported stream codec selected: \(codec)")
                 return
             }
@@ -930,6 +966,7 @@ final class StreamReceiver: ObservableObject {
                 sps = nil
                 pps = nil
                 formatDesc = nil
+                tileDecoder.reset()
                 displayLayer.flushAndRemoveImage()
             }
             let width = obj["width"] as? Int ?? 0
@@ -1016,6 +1053,7 @@ final class StreamReceiver: ObservableObject {
         // retaining that image can otherwise look like a live desktop even
         // when video setup failed.
         displayLayer.flushAndRemoveImage()
+        tileDecoder.reset()
         if let session = decompressionSession {
             VTDecompressionSessionInvalidate(session)
             decompressionSession = nil
@@ -1056,6 +1094,13 @@ final class StreamReceiver: ObservableObject {
             if let v = hevc.maxFrameRate { entry["maxFrameRate"] = v }
             // The decode budget describes the device's decoder, not a codec.
             if let v = hevc.maxPixelsPerSecond ?? maxPixelsPerSecond { entry["maxPixelsPerSecond"] = v }
+            videoCaps.append(entry)
+        }
+        if let tile = tileCapability {
+            var entry: [String: Any] = ["codec": TileWire.codecName]
+            if let v = tile.maxWidth { entry["maxWidth"] = v }
+            if let v = tile.maxHeight { entry["maxHeight"] = v }
+            if let v = tile.maxFrameRate { entry["maxFrameRate"] = v }
             videoCaps.append(entry)
         }
         hello["videoCaps"] = videoCaps
@@ -1216,7 +1261,7 @@ final class StreamReceiver: ObservableObject {
     // MARK: - Socket read + length-prefixed deframing
 
     private func receive(on conn: NWConnection) {
-        conn.receive(minimumIncompleteLength: 1, maximumLength: 1 << 18) {
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 1 << 20) {
             [weak self] data, _, isComplete, error in
             // A replaced connection's last callback must not touch the
             // session (its EOF used to flip `connected` off for the new one).
@@ -1252,10 +1297,14 @@ final class StreamReceiver: ObservableObject {
             handleAnnexB(Data(buffer[start..<end]))
             cursor = end
         }
-        buffer.removeSubrange(buffer.startIndex..<cursor)
+        if cursor == buffer.endIndex {
+            buffer.removeAll(keepingCapacity: true)
+        } else if cursor > buffer.startIndex {
+            buffer.removeSubrange(buffer.startIndex..<cursor)
+        }
     }
 
-    // MARK: - Annex B -> CMSampleBuffer
+    // MARK: - Annex B / Dirty-Tile -> CMSampleBuffer
 
     private func handleAnnexB(_ data: Data) {
         // Pure JSON payload = control message (pong, cursor sprite etc.).
@@ -1264,6 +1313,12 @@ final class StreamReceiver: ObservableObject {
         // against multi-KB JSON (cursor sprites are base64, NUL-free).
         if data.count < 32_768, data.first == UInt8(ascii: "{"), !data.contains(0x00) {
             handleVideoChannelJSON(data)
+            return
+        }
+
+        // Dirty-tile LZ4 4:4:4 BGRA frame ("ODTL" magic).
+        if TileWire.isTileFrame(data) {
+            handleTileFrame(data)
             return
         }
 
@@ -1414,6 +1469,31 @@ final class StreamReceiver: ObservableObject {
         }
     }
 
+    private func handleTileFrame(_ data: Data) {
+        if renderingPaused { return }
+        guard let decoded = tileDecoder.decode(data) else { return }
+        if streamCodec != TileWire.codecName {
+            streamCodec = TileWire.codecName
+        }
+        if decoded.sizeChanged {
+            let w = decoded.header.width
+            let h = decoded.header.height
+            Log.info("lz4tiles surface built: \(w)x\(h) tileSize=\(decoded.header.tileSize)")
+            DispatchQueue.main.async {
+                self.videoSize = CGSize(width: w, height: h)
+            }
+            setStatus("Receiving \(w)×\(h)")
+        }
+        if displayLayer.status == .failed {
+            Log.info("display layer failed (\(String(describing: displayLayer.error))) — flushing")
+            decodeFlushes += 1
+            displayLayer.flush()
+        }
+        displayLayer.enqueue(decoded.sampleBuffer)
+        decodeWindow.append(decoded.decodeMs)
+        recordFramePresented(captureMs: decoded.header.captureMs, sendMs: decoded.header.sendMs)
+    }
+
     private func enqueueFrame(_ nalus: [Data], captureMs: Double? = nil, sendMs: Double? = nil) {
         guard let formatDesc else { return }
         // Backgrounded linger: hardware decode is off-limits there, so drop
@@ -1488,6 +1568,10 @@ final class StreamReceiver: ObservableObject {
             displayLayer.enqueue(sample)
         }
 
+        recordFramePresented(captureMs: captureMs, sendMs: sendMs)
+    }
+
+    private func recordFramePresented(captureMs: Double? = nil, sendMs: Double? = nil) {
         // Per-frame timing for the performance overlay.
         let now = Date()
         if let last = lastFrameAt {
@@ -1534,7 +1618,7 @@ final class StreamReceiver: ObservableObject {
             stats.rttMs = lastRttMs
             stats.e2eSamples = e2eRing
             stats.transport = transport
-            stats.codec = streamCodec == "hevc" ? "HEVC" : "H.264"
+            stats.codec = streamCodec == TileWire.codecName ? "LZ4" : (streamCodec == "hevc" ? "HEVC" : "H.264")
             let medianInterval = percentile(frameIntervals, 0.5)
             stats.hitches = frameIntervals.filter { $0 > medianInterval * 1.5 }.count
             stats.macDrops = macDrops
